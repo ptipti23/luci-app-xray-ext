@@ -5,7 +5,7 @@ local uci = require("uci")
 local ubus = require("ubus")
 local ubus_conn = ubus.connect()
 
-local VERSION = "0.5.0-r4"
+local VERSION = "0.5.0-r5"
 local INTERVAL = 10000
 
 -- Persistent probe outbounds for backup TCP IPv4 subscription health checks.
@@ -292,16 +292,20 @@ local function parse_subscription_response_headers(raw_headers)
     local in_response = false
 
     for line in (raw_headers or ""):gmatch("[^\r\n]+") do
-        -- wget -S indents response lines; diagnostics and progress lines are ignored.
         line = line:gsub("^%s+", "")
+
         if line:match("^HTTP/%d") then
-            -- A redirect can produce several response blocks. Keep only the last.
+            -- A redirect can produce several response blocks.
+            -- Keep only the last.
             headers = {}
             in_response = true
+
         elseif in_response then
             local name, value = line:match("^([^:%s]+)%s*:%s*(.*)$")
+
             if name then
                 name = name:lower()
+
                 if headers[name] then
                     headers[name] = headers[name] .. ", " .. value
                 else
@@ -312,14 +316,21 @@ local function parse_subscription_response_headers(raw_headers)
     end
 
     local metadata = {}
+
     local title = decode_profile_value(headers["profile-title"])
-    if title and title ~= "" then metadata.profile_title = title end
+    if title and title ~= "" then
+        metadata.profile_title = title
+    end
 
     local support_url = decode_profile_value(headers["support-url"])
-    if valid_http_url(support_url) then metadata.support_url = support_url end
+    if valid_http_url(support_url) then
+        metadata.support_url = support_url
+    end
 
     local web_url = decode_profile_value(headers["profile-web-page-url"])
-    if valid_http_url(web_url) then metadata.web_page_url = web_url end
+    if valid_http_url(web_url) then
+        metadata.web_page_url = web_url
+    end
 
     local announce = decode_profile_value(headers["announce"])
     if announce and announce ~= "" and #announce <= MAX_ANNOUNCE_LENGTH then
@@ -327,14 +338,46 @@ local function parse_subscription_response_headers(raw_headers)
     end
 
     local userinfo = headers["subscription-userinfo"]
+
     if userinfo then
         local parsed = {}
+
         for key, value in userinfo:gmatch("([%w_-]+)%s*=%s*(%d+)") do
-            if key == "upload" or key == "download" or key == "total" or key == "expire" then
+            if key == "upload" or key == "download"
+                or key == "total" or key == "expire" then
                 parsed[key] = tonumber(value)
             end
         end
-        if next(parsed) then metadata.userinfo = parsed end
+
+        if next(parsed) then
+            metadata.userinfo = parsed
+        end
+    end
+
+    -- HTTP transfer diagnostics.
+    local content_length = headers["content-length"]
+
+    if content_length then
+        local length = content_length:match("^%s*(%d+)")
+
+        if length then
+            metadata.content_length = tonumber(length)
+        end
+    end
+
+    local diagnostic_headers = {
+        { "transfer-encoding", "transfer_encoding" },
+        { "content-encoding", "content_encoding" },
+        { "content-type", "content_type" },
+        { "connection", "connection" }
+    }
+
+    for _, item in ipairs(diagnostic_headers) do
+        local value = headers[item[1]]
+
+        if value and value ~= "" then
+            metadata[item[2]] = value
+        end
     end
 
     return metadata
@@ -2502,6 +2545,16 @@ local PRIMARY_HEALTH_UPDATE_REASONS = {
     group_dead = true
 }
 
+
+local HEALTH_UPDATE_REASONS = {
+    subscription_dead = true,
+    subscription_dead_retry = true,
+    backup_subscription_dead = true,
+    backup_subscription_dead_retry = true,
+    group_dead = true
+}
+
+
 local function subscription_has_primary_selection(config, ext_id)
     local server_meta = config.server_meta or {}
 
@@ -2524,6 +2577,43 @@ local function subscription_has_primary_selection(config, ext_id)
 end
 
 
+local function recalculate_scheduled_update_due_at(request)
+    if type(request) ~= "table" then
+        return nil
+    end
+
+    if type(request.reasons) ~= "table" then
+        request.reasons = {}
+    end
+
+    if type(request.reason_due_at) ~= "table" then
+        request.reason_due_at = {}
+
+        -- Compatibility with requests created using the old structure.
+        local legacy_due_at = tonumber(request.due_at)
+        if legacy_due_at then
+            for reason, _ in pairs(request.reasons) do
+                request.reason_due_at[reason] = legacy_due_at
+            end
+        end
+    end
+
+    local earliest_due_at = nil
+
+    for reason, _ in pairs(request.reasons) do
+        local due_at = tonumber(request.reason_due_at[reason])
+
+        if due_at and
+           (not earliest_due_at or due_at < earliest_due_at) then
+            earliest_due_at = due_at
+        end
+    end
+
+    request.due_at = earliest_due_at
+    return earliest_due_at
+end
+
+
 local function queue_update_request(
     config,
     ext_id,
@@ -2533,24 +2623,23 @@ local function queue_update_request(
 )
     local sub = config.subscriptions[ext_id]
 
-	local selection_required =
-	    PRIMARY_HEALTH_UPDATE_REASONS[reason] == true
+    local selection_required =
+        PRIMARY_HEALTH_UPDATE_REASONS[reason] == true
 
-	local selection_ok =
-	    not selection_required or
-	    subscription_has_primary_selection(config, ext_id)
+    local selection_ok =
+        not selection_required or
+        subscription_has_primary_selection(config, ext_id)
 
-	local is_subscription_retry =
-	    reason == SUBSCRIPTION_RETRY_REASON and
-	    subscription_can_retry_update(sub, role, ext_id)
+    local is_subscription_retry =
+        reason == SUBSCRIPTION_RETRY_REASON and
+        subscription_can_retry_update(sub, role, ext_id)
 
-	local allowed =
-	    selection_ok and (
-	        (reason == MANUAL_REFRESH_REASON and
-	            subscription_can_manual_update(sub, role)) or
-	        is_subscription_retry or
-	        subscription_can_auto_update(sub, role)
-	    )
+    local allowed = selection_ok and (
+        (reason == MANUAL_REFRESH_REASON and
+            subscription_can_manual_update(sub, role)) or
+        is_subscription_retry or
+        subscription_can_auto_update(sub, role)
+    )
 
     if not allowed then
         return false
@@ -2559,12 +2648,21 @@ local function queue_update_request(
     delay = tonumber(delay) or 0
 
     if delay > 0 then
-	    if reason == MANUAL_REFRESH_REASON then
-	        manual_retry_attempts[ext_id] =
-	            (manual_retry_attempts[ext_id] or 0) + 1
-	    end
-        local request =
-            scheduled_update_requests[ext_id]
+        local pending = pending_update_requests[ext_id]
+
+        -- An identical request is already waiting for immediate execution.
+        if pending and
+           pending.reasons and
+           pending.reasons[reason] then
+            return true
+        end
+
+        if reason == MANUAL_REFRESH_REASON then
+            manual_retry_attempts[ext_id] =
+                (manual_retry_attempts[ext_id] or 0) + 1
+        end
+
+        local request = scheduled_update_requests[ext_id]
 
         if not request then
             request = {
@@ -2572,24 +2670,41 @@ local function queue_update_request(
                 name = sub.name,
                 role = sub.role,
                 reasons = {},
-                due_at = os.time() + delay
+                reason_due_at = {}
             }
 
             scheduled_update_requests[ext_id] = request
         end
 
+        -- Migrate an old-style request if one is encountered.
+        if type(request.reason_due_at) ~= "table" then
+            request.reason_due_at = {}
+
+            local legacy_due_at = tonumber(request.due_at)
+            if legacy_due_at then
+                for existing_reason, _ in pairs(request.reasons) do
+                    request.reason_due_at[existing_reason] =
+                        legacy_due_at
+                end
+            end
+        end
+
         request.reasons[reason] = true
 
         local due_at = os.time() + delay
-        if due_at < request.due_at then
-            request.due_at = due_at
+        local previous_due_at =
+            tonumber(request.reason_due_at[reason])
+
+        -- Repeated scheduling of the same reason must not postpone it.
+        if not previous_due_at or due_at < previous_due_at then
+            request.reason_due_at[reason] = due_at
         end
 
+        recalculate_scheduled_update_due_at(request)
         return true
     end
 
-    local request =
-        pending_update_requests[ext_id]
+    local request = pending_update_requests[ext_id]
 
     if not request then
         request = {
@@ -2604,16 +2719,32 @@ local function queue_update_request(
 
     request.reasons[reason] = true
 
-    -- An explicit manual refresh supersedes a delayed retry for the same
-    -- subscription. Carry its reasons into the immediate request so no work
-    -- is lost and the subscription is not fetched twice unnecessarily.
-    if reason == MANUAL_REFRESH_REASON then
-        local scheduled = scheduled_update_requests[ext_id]
-        if scheduled then
-            for scheduled_reason, _ in pairs(scheduled.reasons) do
+    local scheduled = scheduled_update_requests[ext_id]
+
+    if scheduled then
+        if reason == MANUAL_REFRESH_REASON then
+            -- Manual refresh supersedes every delayed request for this
+            -- subscription, preserving all reasons in the immediate job.
+            for scheduled_reason, _ in pairs(scheduled.reasons or {}) do
                 request.reasons[scheduled_reason] = true
             end
+
             scheduled_update_requests[ext_id] = nil
+
+        elseif scheduled.reasons and scheduled.reasons[reason] then
+            -- An immediate request supersedes a delayed request with
+            -- the same reason, but leaves unrelated reasons untouched.
+            scheduled.reasons[reason] = nil
+
+            if type(scheduled.reason_due_at) == "table" then
+                scheduled.reason_due_at[reason] = nil
+            end
+
+            if next(scheduled.reasons) == nil then
+                scheduled_update_requests[ext_id] = nil
+            else
+                recalculate_scheduled_update_due_at(scheduled)
+            end
         end
     end
 
@@ -2675,11 +2806,24 @@ local function schedule_subscription_retry(
         return false
     end
 
-    local scheduled = scheduled_update_requests[key]
-    if scheduled then
-        state.next_retry_at =
-            tonumber(scheduled.due_at) or state.next_retry_at
-    end
+	local scheduled = scheduled_update_requests[key]
+	local pending = pending_update_requests[key]
+
+	if pending and
+	   pending.reasons and
+	   pending.reasons[SUBSCRIPTION_RETRY_REASON] then
+
+	    state.next_retry_at = now
+
+	elseif scheduled then
+	    state.next_retry_at =
+	        tonumber(
+	            scheduled.reason_due_at and
+	            scheduled.reason_due_at[SUBSCRIPTION_RETRY_REASON]
+	        ) or
+	        tonumber(scheduled.due_at) or
+	        state.next_retry_at
+	end
 
     save_subscription_retry_states()
 
@@ -2759,12 +2903,22 @@ local function restore_subscription_retry_requests(config, now)
                 )
 
                 if queued then
-                    scheduled = scheduled_update_requests[key]
+					pending = pending_update_requests[key]
+					scheduled = scheduled_update_requests[key]
 
-                    if scheduled then
-                        state.next_retry_at =
-                            tonumber(scheduled.due_at) or due_at
-                    end
+					if pending and
+					   pending.reasons and
+					   pending.reasons[SUBSCRIPTION_RETRY_REASON] then
+
+					    state.next_retry_at = now
+
+					elseif scheduled then
+					    state.next_retry_at =
+					        tonumber(
+					            scheduled.reason_due_at and
+					            scheduled.reason_due_at[SUBSCRIPTION_RETRY_REASON]
+					        ) or due_at
+					end
 
                     print(
                         "xray_extd: SUBSCRIPTION RETRY RESTORED ext_id=" ..
@@ -2812,44 +2966,52 @@ local function cancel_scheduled_update_reason(
     ext_id,
     reason
 )
-    local request = scheduled_update_requests[ext_id]
+    local key = tostring(ext_id)
+    local request = scheduled_update_requests[key]
 
     if not request then
-        return
+        return false
     end
 
-    request.reasons[reason] = nil
+    local changed =
+        request.reasons and
+        request.reasons[reason] == true
 
-    if next(request.reasons) == nil then
-        scheduled_update_requests[ext_id] = nil
+    if request.reasons then
+        request.reasons[reason] = nil
     end
+
+    if type(request.reason_due_at) == "table" then
+        request.reason_due_at[reason] = nil
+    end
+
+    if not request.reasons or next(request.reasons) == nil then
+        scheduled_update_requests[key] = nil
+    else
+        recalculate_scheduled_update_due_at(request)
+    end
+
+    return changed
 end
 
 
 local function cancel_queued_update_reason(ext_id, reason)
-    local changed = false
+    local key = tostring(ext_id)
 
-    local scheduled = scheduled_update_requests[ext_id]
+    local changed =
+        cancel_scheduled_update_reason(key, reason)
 
-    if scheduled
-       and scheduled.reasons
-       and scheduled.reasons[reason] then
-        changed = true
-    end
+    local pending = pending_update_requests[key]
 
-    cancel_scheduled_update_reason(ext_id, reason)
-
-    local pending = pending_update_requests[ext_id]
-
-    if pending
-       and pending.reasons
-       and pending.reasons[reason] then
+    if pending and
+       pending.reasons and
+       pending.reasons[reason] then
 
         changed = true
         pending.reasons[reason] = nil
 
         if next(pending.reasons) == nil then
-            pending_update_requests[ext_id] = nil
+            pending_update_requests[key] = nil
         end
     end
 
@@ -2866,20 +3028,10 @@ local function clear_subscription_retry_state(ext_id)
     subscription_retry_states[key] = nil
     manual_retry_attempts[key] = nil
 
-    cancel_scheduled_update_reason(
+    cancel_queued_update_reason(
         key,
         SUBSCRIPTION_RETRY_REASON
     )
-
-    local pending = pending_update_requests[key]
-
-    if pending then
-        pending.reasons[SUBSCRIPTION_RETRY_REASON] = nil
-
-        if next(pending.reasons) == nil then
-            pending_update_requests[key] = nil
-        end
-    end
 
     if had_state then
         save_subscription_retry_states()
@@ -2907,10 +3059,15 @@ local function prune_unselected_primary_health_requests(config)
                     local removed = false
 
                     for reason, _ in pairs(request.reasons) do
-                        if PRIMARY_HEALTH_UPDATE_REASONS[reason] then
-                            request.reasons[reason] = nil
-                            removed = true
-                        end
+						if PRIMARY_HEALTH_UPDATE_REASONS[reason] then
+						    request.reasons[reason] = nil
+
+						    if type(request.reason_due_at) == "table" then
+						        request.reason_due_at[reason] = nil
+						    end
+
+						    removed = true
+						end
                     end
 
                     if removed then
@@ -2920,9 +3077,11 @@ local function prune_unselected_primary_health_requests(config)
                             " reason=no selected primary servers"
                         )
 
-                        if next(request.reasons) == nil then
-                            queue[ext_id] = nil
-                        end
+						if next(request.reasons) == nil then
+						    queue[ext_id] = nil
+						elseif queue == scheduled_update_requests then
+						    recalculate_scheduled_update_due_at(request)
+						end
                     end
                 end
             end
@@ -2948,7 +3107,25 @@ end
 
 local function promote_due_update_requests(now)
     for ext_id, request in pairs(scheduled_update_requests) do
-        if request.due_at <= now then
+        recalculate_scheduled_update_due_at(request)
+
+        local due_reasons = {}
+
+        for reason, _ in pairs(request.reasons or {}) do
+            local reason_due_at =
+                tonumber(
+                    request.reason_due_at and
+                    request.reason_due_at[reason]
+                ) or
+                tonumber(request.due_at) or
+                now
+
+            if reason_due_at <= now then
+                due_reasons[#due_reasons + 1] = reason
+            end
+        end
+
+        if #due_reasons > 0 then
             local pending = pending_update_requests[ext_id]
 
             if not pending then
@@ -2962,11 +3139,21 @@ local function promote_due_update_requests(now)
                 pending_update_requests[ext_id] = pending
             end
 
-            for reason, _ in pairs(request.reasons) do
+            -- Promote only the reasons whose individual deadlines expired.
+            for _, reason in ipairs(due_reasons) do
                 pending.reasons[reason] = true
+                request.reasons[reason] = nil
+
+                if type(request.reason_due_at) == "table" then
+                    request.reason_due_at[reason] = nil
+                end
             end
 
-            scheduled_update_requests[ext_id] = nil
+            if next(request.reasons) == nil then
+                scheduled_update_requests[ext_id] = nil
+            else
+                recalculate_scheduled_update_due_at(request)
+            end
         end
     end
 end
@@ -4540,6 +4727,8 @@ end
 -- Асинхронная загрузка подписок
 -- ============================================================
 
+local request_has_health_update_reason
+local subscription_health_recovery_in_progress
 local dispatch_pending_subscription_fetches
 local process_completed_subscription_fetches
 
@@ -4623,33 +4812,63 @@ local function classify_wget_failure(stderr)
     stderr = tostring(stderr or "")
     local lower = stderr:lower()
 
-    local http_status =
-        stderr:match("HTTP/%d%.%d%s+(%d%d%d)") or
-        stderr:match("ERROR%s+(%d%d%d):")
+    -- Получаем последний HTTP-статус из stderr.
+    local http_status
 
-    if http_status then
-        return "http_status=" .. http_status
+    for status in lower:gmatch("http/%d%.%d%s+(%d%d%d)") do
+        http_status = status
     end
 
+    if not http_status then
+        for status in lower:gmatch("error%s+(%d%d%d):") do
+            http_status = status
+        end
+    end
+
+    -- Сначала ищем настоящую причину сетевой ошибки.
     local patterns = {
         {"unable to resolve host", "dns_resolution_failed"},
         {"temporary failure in name resolution", "dns_resolution_failed"},
+        {"name or service not known", "dns_resolution_failed"},
+
         {"connection timed out", "connection_timeout"},
         {"timed out", "connection_timeout"},
         {"connection refused", "connection_refused"},
         {"connection reset", "connection_reset"},
+        {"connection aborted", "connection_aborted"},
+        {"connection closed", "connection_closed"},
+
         {"network is unreachable", "network_unreachable"},
         {"no route to host", "no_route_to_host"},
+        {"network failure", "network_failure"},
+
+        {"read error", "read_error"},
+        {"failed to read", "read_error"},
+        {"unexpected eof", "unexpected_eof"},
+        {"premature end", "premature_eof"},
+
         {"certificate", "tls_certificate_error"},
         {"gnutls", "tls_error"},
-        {"ssl", "tls_error"},
-        {"handshake failed", "tls_handshake_failed"}
+        {"handshake failed", "tls_handshake_failed"},
+        {"ssl", "tls_error"}
     }
 
     for _, item in ipairs(patterns) do
         if lower:find(item[1], 1, true) then
-            return item[2]
+            local reason = item[2]
+
+            if http_status then
+                reason = reason .. "; http_status=" .. http_status
+            end
+
+            return reason
         end
+    end
+
+    -- Если сетевую ошибку распознать не удалось,
+    -- хотя бы возвращаем HTTP-статус.
+    if http_status then
+        return "http_status=" .. http_status
     end
 
     return "unclassified_stderr_bytes=" .. tostring(#stderr)
@@ -4657,33 +4876,62 @@ end
 
 -- Прочитать и разобрать уже скачанные файлы.
 local function parse_subscription_download(job, exit_code)
-	local body = read_subscription_temp_file(job.body_path)
-	local raw_headers = read_subscription_temp_file(job.headers_path)
+    local body = read_subscription_temp_file(job.body_path)
+    local raw_headers = read_subscription_temp_file(job.headers_path)
 
-	local wget_failure = nil
+    local response_metadata =
+        parse_subscription_response_headers(raw_headers)
 
-	if exit_code ~= 0 then
-	    wget_failure = classify_wget_failure(raw_headers)
-	end
+    local wget_failure = nil
 
-	os.remove(job.body_path)
-	os.remove(job.headers_path)
+    if exit_code ~= 0 then
+        wget_failure = classify_wget_failure(raw_headers)
+    end
 
-	if job.pid_path then
-	    os.remove(job.pid_path)
-	end
+    os.remove(job.body_path)
+    os.remove(job.headers_path)
+
+    if job.pid_path then
+        os.remove(job.pid_path)
+    end
 
     if job.timed_out then
         return false,
             "wget timed out after " ..
-            tostring(SUBSCRIPTION_FETCH_TIMEOUT) .. " seconds"
+            tostring(SUBSCRIPTION_FETCH_TIMEOUT) ..
+            " seconds; body_bytes=" .. tostring(#body)
     end
 
-	if exit_code ~= 0 then
-	    return false,
-	        "wget failed: exit_code=" .. tostring(exit_code) ..
-	        "; " .. tostring(wget_failure)
-	end
+    if exit_code ~= 0 then
+        local diagnostics = {
+            "body_bytes=" .. tostring(#body)
+        }
+
+        if response_metadata.content_length then
+            diagnostics[#diagnostics + 1] =
+                "content_length=" ..
+                tostring(response_metadata.content_length)
+        end
+
+        for _, key in ipairs({
+            "transfer_encoding",
+            "content_encoding",
+            "content_type",
+            "connection"
+        }) do
+            local value = response_metadata[key]
+
+            if value then
+                diagnostics[#diagnostics + 1] =
+                    key .. "=" .. tostring(value)
+            end
+        end
+
+        return false,
+            "wget failed: exit_code=" .. tostring(exit_code) ..
+            "; " .. tostring(wget_failure) ..
+            "; " .. table.concat(diagnostics, "; ")
+    end
 
     if body == "" then
         return false, "wget returned an empty response"
@@ -4737,8 +4985,207 @@ local function parse_subscription_download(job, exit_code)
         unsupported = tonumber(info.unsupported) or 0,
         ignored = tonumber(info.ignored) or 0,
         safe_to_remove = info.safe_to_remove == true,
-        metadata = parse_subscription_response_headers(raw_headers)
+        metadata = response_metadata
     }
+end
+
+
+-- ============================================================
+-- Persistent router identity for subscription requests
+-- ============================================================
+
+local ROUTER_DEVICE_ID_PATH = "/etc/xray_ext/device_id"
+local router_subscription_identity_cache = nil
+
+local function read_router_identity_file(path)
+    local file = io.open(path, "r")
+
+    if not file then
+        return nil
+    end
+
+    local value = file:read("*a") or ""
+    file:close()
+
+    return trim(value)
+end
+
+local function valid_router_device_id(value)
+    return type(value) == "string"
+        and #value == 16
+        and value:match("^[0-9a-f]+$") ~= nil
+end
+
+local function get_router_device_id()
+    local current = read_router_identity_file(ROUTER_DEVICE_ID_PATH)
+
+    if valid_router_device_id(current) then
+        return current
+    end
+
+    local mkdir_result = os.execute(
+        "mkdir -p /etc/xray_ext >/dev/null 2>&1"
+    )
+
+    if mkdir_result ~= 0 and mkdir_result ~= true then
+        return nil, "cannot create /etc/xray_ext"
+    end
+
+    local uuid_pipe = io.popen(
+        "cat /proc/sys/kernel/random/uuid 2>/dev/null",
+        "r"
+    )
+
+    if not uuid_pipe then
+        return nil, "cannot generate router UUID"
+    end
+
+    local uuid = uuid_pipe:read("*a") or ""
+    uuid_pipe:close()
+
+    local device_id = uuid
+        :gsub("[^0-9a-fA-F]", "")
+        :sub(1, 16)
+        :lower()
+
+    if not valid_router_device_id(device_id) then
+        return nil, "generated router UUID is invalid"
+    end
+
+    local temp_path =
+        ROUTER_DEVICE_ID_PATH .. ".tmp." .. device_id
+
+    local file, open_error = io.open(temp_path, "w")
+
+    if not file then
+        return nil, "cannot create router ID file: " ..
+            tostring(open_error)
+    end
+
+    local write_ok, write_error =
+        file:write(device_id, "\n")
+
+    local close_ok, close_error = file:close()
+
+    if not write_ok or not close_ok then
+        os.remove(temp_path)
+
+        return nil, "cannot write router ID: " ..
+            tostring(write_error or close_error)
+    end
+
+    local chmod_result = os.execute(
+        "chmod 600 " .. shell_quote(temp_path) ..
+        " >/dev/null 2>&1"
+    )
+
+    if chmod_result ~= 0 and chmod_result ~= true then
+        os.remove(temp_path)
+        return nil, "cannot protect router ID file"
+    end
+
+    local rename_ok, rename_error =
+        os.rename(temp_path, ROUTER_DEVICE_ID_PATH)
+
+    if not rename_ok then
+        os.remove(temp_path)
+
+        -- Another invocation may have created the ID.
+        current = read_router_identity_file(ROUTER_DEVICE_ID_PATH)
+
+        if valid_router_device_id(current) then
+            return current
+        end
+
+        return nil, "cannot save router ID: " ..
+            tostring(rename_error)
+    end
+
+    return device_id
+end
+
+local function get_router_subscription_identity()
+    if router_subscription_identity_cache then
+        return router_subscription_identity_cache
+    end
+
+    local device_id, id_error = get_router_device_id()
+
+    if not device_id then
+        return nil, id_error
+    end
+
+    -- Read the actual GNU Wget version installed on the device.
+    local wget_pipe = io.popen(
+        "/usr/bin/wget --version 2>/dev/null",
+        "r"
+    )
+
+    local wget_first_line = ""
+
+    if wget_pipe then
+        wget_first_line = wget_pipe:read("*l") or ""
+        wget_pipe:close()
+    end
+
+    local wget_version =
+        wget_first_line:match("^GNU Wget%s+(.+)$")
+
+    local user_agent = "Wget"
+
+    if wget_version and trim(wget_version) ~= "" then
+        user_agent = "Wget/" .. trim(wget_version)
+    end
+
+    -- OpenWrt release.
+    local os_version = "unknown"
+    local release_file = io.open("/etc/openwrt_release", "r")
+
+    if release_file then
+        for line in release_file:lines() do
+            local value = line:match("^DISTRIB_RELEASE=(.*)$")
+
+            if value then
+                value = value:gsub("^['\"]", "")
+                value = value:gsub("['\"]$", "")
+                value = trim(value)
+
+                if value ~= "" then
+                    os_version = value
+                    break
+                end
+            end
+        end
+
+        release_file:close()
+    end
+
+    -- Actual hardware model.
+    local model = read_router_identity_file("/tmp/sysinfo/model")
+
+    if not model or model == "" then
+        model = "OpenWrt device"
+    end
+
+    -- Never allow line breaks inside HTTP header values.
+    model = model:gsub("[\r\n]", " ")
+
+    router_subscription_identity_cache = {
+        user_agent = user_agent,
+        hwid = device_id,
+        device_os = "OpenWrt",
+        os_version = os_version,
+        model = model
+    }
+
+    print(
+        "xray_extd: subscription identity initialized" ..
+        " os=" .. os_version ..
+        " model=" .. model ..
+        " user_agent=" .. user_agent
+    )
+
+    return router_subscription_identity_cache
 end
 
 
@@ -4774,17 +5221,51 @@ local function start_subscription_download(
         return nil, "cannot allocate temporary headers file"
     end
 
-    local wget_command =
-        "/usr/bin/wget -S -T 20 -t 1 -O - " ..
+    local identity, identity_error =
+        get_router_subscription_identity()
+
+    if not identity then
+        os.remove(body_path)
+        os.remove(headers_path)
+
+        if pid_path then
+            os.remove(pid_path)
+        end
+
+        return nil,
+            "cannot prepare router subscription identity: " ..
+            tostring(identity_error)
+    end
+
+    local wget_arguments =
+        " -S -T 30 -t 1 -U " ..
+        shell_quote(identity.user_agent) ..
+
+        " --header=" ..
+        shell_quote("X-Hwid: " .. identity.hwid) ..
+
+        " --header=" ..
+        shell_quote("X-Device-Os: " .. identity.device_os) ..
+
+        " --header=" ..
+        shell_quote("X-Ver-Os: " .. identity.os_version) ..
+
+        " --header=" ..
+        shell_quote("X-Device-Model: " .. identity.model) ..
+
+        " -O - " ..
         shell_quote(sub.url)
 
+    local wget_command =
+        "/usr/bin/wget" .. wget_arguments
+
     if config and config.subscription_direct then
-		wget_command =
-		    "/sbin/start-stop-daemon -S -m -p " ..
-		    shell_quote(pid_path) ..
-		    " -c xrayext:xrayext " ..
-		    "-x /usr/bin/wget -- --no-hsts -S -T 20 -t 1 -O - " ..
-		    shell_quote(sub.url)
+        wget_command =
+            "/sbin/start-stop-daemon -S -m -p " ..
+            shell_quote(pid_path) ..
+            " -c xrayext:xrayext " ..
+            "-x /usr/bin/wget -- --no-hsts" ..
+            wget_arguments
     end
 
     -- Shell opens both files before executing wget.
@@ -5116,6 +5597,20 @@ dispatch_pending_subscription_fetches = function(config, now)
 
                     finish_manual_refresh_target(ext_id, false)
 
+				elseif request_has_health_update_reason(request)
+				   and subscription_health_recovery_in_progress(config, ext_id) then
+
+				    -- Keep the request pending while the recovery confirmation is in progress.
+				    if not request.recovery_wait_logged then
+				        print(
+				            "xray_extd: UPDATE DEFERRED ext_id=" ..
+				            ext_id ..
+				            " reason=waiting for health recovery confirmation"
+				        )
+
+				        request.recovery_wait_logged = true
+				    end
+
                 elseif active_subscription_fetch_count <
                     MAX_PARALLEL_SUBSCRIPTION_FETCHES then
 
@@ -5259,6 +5754,68 @@ local function update_request_exists(ext_id)
 end
 
 
+request_has_health_update_reason = function(request)
+    if type(request) ~= "table"
+       or type(request.reasons) ~= "table" then
+        return false
+    end
+
+    -- Explicit user action and failed-download retries must not be delayed
+    -- by health recovery confirmation.
+    if request.reasons[MANUAL_REFRESH_REASON] == true
+       or request.reasons[SUBSCRIPTION_RETRY_REASON] == true then
+        return false
+    end
+
+    for reason, _ in pairs(request.reasons) do
+        if HEALTH_UPDATE_REASONS[reason] then
+            return true
+        end
+    end
+
+    return false
+end
+
+
+subscription_health_recovery_in_progress = function(
+    config,
+    ext_id
+)
+    local target_ext_id = tostring(ext_id)
+
+    -- Individual subscription recovery, including backup subscriptions.
+    for key, confirmed in pairs(subscription_dead_confirmed) do
+        if confirmed then
+            local key_ext_id = key:match("^[^:]+:(.+)$")
+
+            if key_ext_id == target_ext_id
+               and (tonumber(subscription_live_streak[key]) or 0) > 0 then
+                return true, key
+            end
+        end
+    end
+
+    -- Whole primary-group recovery.
+    local server_meta = config.server_meta or {}
+
+    for group_name, confirmed in pairs(group_dead_confirmed) do
+        if confirmed
+           and (tonumber(group_live_streak[group_name]) or 0) > 0 then
+
+            for _, cfg in ipairs(config[group_name] or {}) do
+                local meta = server_meta[cfg]
+
+                if meta and tostring(meta.ext_id) == target_ext_id then
+                    return true, group_name
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+
 -- Health checks share the proven primary-subscription algorithm, but backup
 -- subscriptions use independent confirmation thresholds and role-specific
 -- update reasons. State is tracked per (group, ext_id), never for one combined
@@ -5393,11 +5950,11 @@ local function process_subscription_states(
                 subscription_dead_confirmed[key] = false
 
                 if not subscription_has_confirmed_dead(ext_id) then
-                    cancel_scheduled_update_reason(
+                    cancel_queued_update_reason(
                         ext_id,
                         dead_reason
                     )
-                    cancel_scheduled_update_reason(
+                    cancel_queued_update_reason(
                         ext_id,
                         retry_reason
                     )
@@ -5639,6 +6196,7 @@ local function stop_failover_group(group_name, list_name, backup_list)
 end
 
 
+
 local function process_failover_group(
     group_name,
     result,
@@ -5652,6 +6210,7 @@ local function process_failover_group(
     if state == "dead" then
         group_dead_streak[group_name] =
             group_dead_streak[group_name] + 1
+
         group_live_streak[group_name] = 0
 
         if last_group_states[group_name] ~= state then
@@ -5663,6 +6222,7 @@ local function process_failover_group(
                 " -> " ..
                 state
             )
+
             last_group_states[group_name] = state
         end
 
@@ -5703,6 +6263,7 @@ local function process_failover_group(
     if state == "available" then
         group_live_streak[group_name] =
             group_live_streak[group_name] + 1
+
         group_dead_streak[group_name] = 0
 
         if last_group_states[group_name] ~= state then
@@ -5714,84 +6275,71 @@ local function process_failover_group(
                 " -> " ..
                 state
             )
+
             last_group_states[group_name] = state
         end
 
-		if failover_active[group_name]
-		   and group_live_streak[group_name] >= FAILOVER_LIVE_CONFIRM then
+        -- Wait for the complete LIVE confirmation streak before treating
+        -- the group as recovered.
+        if group_live_streak[group_name] >= FAILOVER_LIVE_CONFIRM then
 
-		    if group_live_streak[group_name] == FAILOVER_LIVE_CONFIRM then
-		        print(
-		            "xray_extd: GROUP " ..
-		            group_name ..
-		            " confirmed AVAILABLE after " ..
-		            tostring(group_live_streak[group_name]) ..
-		            " checks"
-		        )
-		    end
+            if group_live_streak[group_name] == FAILOVER_LIVE_CONFIRM then
+                print(
+                    "xray_extd: GROUP " ..
+                    group_name ..
+                    " confirmed AVAILABLE after " ..
+                    tostring(group_live_streak[group_name]) ..
+                    " checks"
+                )
+            end
 
-		    local cleanup_done =
-		        stop_failover_group(
-		            group_name,
-		            list_name,
-		            backup_list
-		        )
+            -- Recovery is confirmed independently of runtime cleanup.
+            -- Do not keep the group marked as dead while removing backups.
+            group_dead_confirmed[group_name] = false
 
-		    if cleanup_done then
-		        group_dead_confirmed[group_name] = false
+            -- Cancel stale group_dead requests in both scheduled and
+            -- pending queues for subscriptions represented in this group.
+            local recovered_ext_ids =
+                get_result_subscription_ids(
+                    result,
+                    server_meta
+                )
 
-		        local recovered_ext_ids =
-		            get_result_subscription_ids(
-		                result,
-		                server_meta
-		            )
+            local cancelled = false
 
-		        for ext_id, _ in pairs(recovered_ext_ids) do
-		            cancel_queued_update_reason(
-		                ext_id,
-		                "group_dead"
-		            )
-		        end
-		    end
+            for ext_id, _ in pairs(recovered_ext_ids) do
+                if cancel_queued_update_reason(
+                    ext_id,
+                    "group_dead"
+                ) then
+                    cancelled = true
+                end
+            end
 
-		else
-		    if not failover_active[group_name] then
-		        group_dead_confirmed[group_name] = false
+            if cancelled then
+                print(
+                    "xray_extd: GROUP " ..
+                    group_name ..
+                    " recovered; stale group_dead requests cancelled"
+                )
+            end
 
-		        -- No active failover: the primary group recovered by itself.
-		        -- Cancel its delayed group_dead refresh after confirmed recovery.
-		        if group_live_streak[group_name] >= FAILOVER_LIVE_CONFIRM then
-		            local recovered_ext_ids =
-		                get_result_subscription_ids(
-		                    result,
-		                    server_meta
-		                )
-
-		            local cancelled = false
-
-		            for ext_id, _ in pairs(recovered_ext_ids) do
-		                if cancel_queued_update_reason(
-		                    ext_id,
-		                    "group_dead"
-		                ) then
-		                    cancelled = true
-		                end
-		            end
-
-		            if cancelled then
-		                print(
-		                    "xray_extd: GROUP " ..
-		                    group_name ..
-		                    " recovered without failover; stale group_dead requests cancelled"
-		                )
-		            end
-		        end
-		    end
-		end
+            -- Cleanup is retried on subsequent heartbeats if it fails.
+            -- It must not prevent health recovery from being recorded.
+            if failover_active[group_name] then
+                stop_failover_group(
+                    group_name,
+                    list_name,
+                    backup_list
+                )
+            end
+        end
 
         return
     end
 
+    -- Unknown state interrupts both confirmation streaks.
+    -- Keep the confirmed-dead flag until recovery is actually confirmed.
     group_dead_streak[group_name] = 0
     group_live_streak[group_name] = 0
 
@@ -5804,9 +6352,11 @@ local function process_failover_group(
             " -> " ..
             state
         )
+
         last_group_states[group_name] = state
     end
 end
+
 
 
 -- ============================================================
