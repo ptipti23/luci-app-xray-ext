@@ -7,8 +7,8 @@ LUCI_DESCRIPTION:=Subscription management, server health monitoring and balancer
 LUCI_DEPENDS:=+luci-base +luci-app-xray +lua +lua-cjson +libubox-lua +libubus-lua +libuci-lua +wget-ssl +libnghttp2
 LUCI_BUILD_DEPENDS:=lua nghttp2
 
-PKG_VERSION:=0.5.0
-PKG_RELEASE:=5
+PKG_VERSION:=0.6.0
+PKG_RELEASE:=1
 
 # The init script and helper scripts are executable at runtime. ZIP files made
 # on Windows may lose Unix mode bits, so restore them after luci.mk copies root/.

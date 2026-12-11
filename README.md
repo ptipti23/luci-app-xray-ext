@@ -1,6 +1,6 @@
 # Xray Extender
 
-A LuCI companion for `luci-app-xray`. Xray Extender adds subscription management, server health monitoring, backup server management, automatic failover and runtime outbound control.
+A LuCI companion for `luci-app-xray`. Xray Extender adds subscription management, server health monitoring, backup server management, automatic failover, runtime outbound control and configurable BitTorrent routing.
 
 The extension works alongside the original `luci-app-xray` package. It does not replace Xray-core or its configuration interface.
 
@@ -14,6 +14,9 @@ The extension works alongside the original `luci-app-xray` package. It does not 
 - **Automatic failover** — dynamically add backup outbounds when a primary group becomes unavailable and remove them when normal operation is restored.
 - **Runtime outbound management** — inspect, add and remove Xray outbounds without restarting Xray.
 - **Balancer monitoring** — inspect current balancer selections and runtime outbound membership.
+- **BitTorrent routing** — choose between `off`, `direct` and `selected` modes, with separate TCP and UDP routing paths.
+- **Torrent server selection** — use dedicated TCP/UDP balancers and per-server runtime outbounds for the servers selected for BitTorrent traffic.
+- **Torrent monitoring** — view selected servers, Observatory ping/status and cumulative TCP/UDP download and upload counters.
 - **Resolver settings** — configure DNS resolution strategies and DNS servers for imported nodes.
 - **Direct subscription downloads** — optionally fetch subscription URLs outside Xray transparent proxying.
 - **Upstream compatibility patches** — apply guarded, repeatable patches required by the installed `luci-app-xray` version.
@@ -165,6 +168,29 @@ When a primary group is confirmed available again, stale scheduled `group_dead` 
 This prevents unnecessary subscription downloads after a primary group recovers on its own.
 
 **Important:** a server reported as alive by the current health checks is not necessarily capable of delivering usable application throughput. Connection health and real-world service quality are different measurements. Quality-aware failover remains a separate area for future development.
+
+## BitTorrent routing
+
+Xray Extender provides a dedicated routing mode for BitTorrent traffic. TCP and UDP are handled separately so that both transport types can use their own balancer and selected server set.
+
+The `torrent_mode` option supports three modes:
+
+- **`off`** — do not apply the dedicated BitTorrent routing policy.
+- **`direct`** — send BitTorrent traffic through the `direct` outbound.
+- **`selected`** — send BitTorrent TCP and UDP traffic through their dedicated balancers, using the servers selected in the LuCI interface.
+
+In `selected` mode, each selected Xray server receives separate runtime outbounds for Torrent TCP and Torrent UDP. The daemon reconciles the desired outbounds with the running Xray instance using the runtime Add Outbound (ADO) and Remove Outbound (RMO) operations. The two transport paths remain independent, allowing their health and selected-server state to be monitored separately.
+
+The Balancers page displays Torrent TCP and Torrent UDP information when `selected` mode is active. It includes the selected server, Observatory delay/status and cumulative traffic counters. Traffic counters are totals accumulated since the current Xray process started, not instantaneous transfer speeds. The Direct traffic row remains available separately.
+
+### BitTorrent client ports
+
+The LuCI settings helper shows matching port settings for µTorrent and qBittorrent. Use a fixed incoming connection port and configure the client's outgoing port range to match the values displayed by Xray Extender. The current defaults are:
+
+- Incoming connections: `42000`.
+- Outgoing ports: `41000`–`41999`.
+
+In the client, disable random incoming-port selection when using this fixed-port routing setup. Restart the BitTorrent client after changing its port settings.
 
 ## Blackhole fallback for balancers
 

@@ -288,3 +288,60 @@ msgstr "Подписки, ожидают повтора: %d."
 
 msgid "Failed attempts: %d."
 msgstr "Неудачных попыток: %d."
+
+msgid "Direct"
+msgstr "Напрямую"
+
+msgid "Download"
+msgstr "Скачано"
+
+msgid "Upload"
+msgstr "Отдано"
+
+msgid "Torrent TCP"
+msgstr "Торренты TCP"
+
+msgid "Torrent UDP"
+msgstr "Торренты UDP"
+
+msgid "Configure the following settings in your BitTorrent client:"
+msgstr "Настройте следующие параметры в используемом BitTorrent-клиенте:"
+
+msgid "Settings - Connection"
+msgstr "Настройки — Соединение"
+
+msgid "Incoming connections port: %d"
+msgstr "Порт входящих соединений: %d"
+
+msgid "Disable random port on startup."
+msgstr "Отключите случайный порт при запуске."
+
+msgid "Settings - Advanced"
+msgstr "Настройки — Дополнительно"
+
+msgid "net.outgoing_port: %d"
+msgstr "net.outgoing_port: %d"
+
+msgid "net.outgoing_max_port: %d"
+msgstr "net.outgoing_max_port: %d"
+
+msgid "Options - Connection"
+msgstr "Настройки — Соединение"
+
+msgid "Port used for incoming connections: %d"
+msgstr "Порт входящих соединений: %d"
+
+msgid "Use a fixed port (do not use Random)."
+msgstr "Используйте фиксированный порт вместо случайного."
+
+msgid "Options - Advanced"
+msgstr "Настройки — Дополнительно"
+
+msgid "Outgoing ports (Min): %d"
+msgstr "Исходящие порты (минимум): %d"
+
+msgid "Outgoing ports (Max): %d"
+msgstr "Исходящие порты (максимум): %d"
+
+msgid "Restart your BitTorrent client after changing these settings."
+msgstr "После изменения этих параметров перезапустите BitTorrent-клиент."

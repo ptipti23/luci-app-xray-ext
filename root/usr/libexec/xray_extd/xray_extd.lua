@@ -5,7 +5,7 @@ local uci = require("uci")
 local ubus = require("ubus")
 local ubus_conn = ubus.connect()
 
-local VERSION = "0.5.0-r5"
+local VERSION = "0.6.0-r1"
 local INTERVAL = 10000
 
 -- Persistent probe outbounds for backup TCP IPv4 subscription health checks.
@@ -1955,7 +1955,10 @@ local function read_xray_config()
         subscription_dead_confirm = 3,
         subscription_live_confirm = 9,
         backup_subscription_dead_confirm = 3,
-        backup_subscription_live_confirm = 9
+        backup_subscription_live_confirm = 9,
+
+        torrent_mode = "off",
+        torrent_servers = {}
     }
 
     local server_section_order = 0
@@ -2088,6 +2091,12 @@ local function read_xray_config()
                 section.backup_subscription_live_confirm,
                 config.backup_subscription_live_confirm
             )
+
+            config.torrent_mode =
+                section.torrent_mode or "off"
+
+            config.torrent_servers =
+                normalize_list(section.torrent_servers)
 
             return false
         end
@@ -2278,6 +2287,7 @@ local function reconcile_backup_tcp_v4_probes(config, now)
 
     return desired_cfgs
 end
+
 
 -- ============================================================
 -- Состояние failover
@@ -4032,6 +4042,104 @@ local function set_target_fields(cursor, section, target)
 end
 
 
+-- ============================================================
+-- Синхронизация выбранных BitTorrent outbound'ов
+-- ============================================================
+
+local function reconcile_torrent_outbounds(config)
+
+    local runtime = get_runtime_outbounds()
+
+    if not runtime or type(runtime.tags) ~= "table" then
+        return
+    end
+
+    local prefixes = {
+        "torrent_tcp@balancer_outbound:",
+        "torrent_udp@balancer_outbound:"
+    }
+
+    local function is_torrent_tag(tag)
+        for _, prefix in ipairs(prefixes) do
+            if tag:sub(1, #prefix) == prefix then
+                return true
+            end
+        end
+
+        return false
+    end
+
+    local desired = {}
+
+    if config.torrent_mode == "selected" then
+
+        for _, value in ipairs(config.torrent_servers or {}) do
+
+            local cfg = tostring(value)
+            local server = config.server_meta[cfg]
+
+            if cfg ~= ""
+               and server
+               and tostring(server.subscription_missing or "") ~= "1" then
+
+                for _, list_name in ipairs({
+                    "torrent_tcp",
+                    "torrent_udp"
+                }) do
+
+                    local tag =
+                        list_name ..
+                        "@balancer_outbound:" ..
+                        cfg
+
+                    desired[tag] = {
+                        cfg = cfg,
+                        list_name = list_name
+                    }
+                end
+            end
+        end
+    end
+
+    -- Cancel rebuilds for servers no longer selected.
+    for tag in pairs(pending_runtime_rebuilds) do
+        if is_torrent_tag(tag) and not desired[tag] then
+            pending_runtime_rebuilds[tag] = nil
+        end
+    end
+
+    -- Remove runtime outbounds that are no longer needed.
+    for tag in pairs(runtime.tags) do
+
+        if is_torrent_tag(tag) and not desired[tag] then
+
+            pending_runtime_removals[tag] =
+                pending_runtime_removals[tag] or {
+                    last_log = 0
+                }
+        end
+    end
+
+    -- Add missing outbounds for selected servers.
+    for tag, state in pairs(desired) do
+
+        pending_runtime_removals[tag] = nil
+
+        if not runtime.tags[tag]
+           and not pending_runtime_rebuilds[tag] then
+
+            pending_runtime_rebuilds[tag] = {
+                tag = tag,
+                list_name = state.list_name,
+                cfg = state.cfg,
+                phase = "add",
+                last_log = 0
+            }
+        end
+    end
+end
+
+
 local function find_subscription_section(ext_id)
     local cursor = uci.cursor()
     local found = nil
@@ -4318,6 +4426,31 @@ local function apply_subscription_plan(config, ext_id, sub, plan, now)
                     }
                 end
             end
+
+            local torrent_selected = false
+
+            for _, cfg in ipairs(config and config.torrent_servers or {}) do
+                if tostring(cfg) == tostring(row.section) then
+                    torrent_selected = true
+                    break
+                end
+            end
+
+            for _, list_name in ipairs({
+                "torrent_tcp",
+                "torrent_udp"
+            }) do
+                local tag =
+                    list_name .. "@balancer_outbound:" .. row.section
+
+                if torrent_selected or (runtime and runtime.tags[tag]) then
+                    pending_runtime_removals[tag] = {
+                        tag = tag,
+                        last_log = 0
+                    }
+                end
+            end
+
         end
     end
 
@@ -4346,6 +4479,36 @@ local function apply_subscription_plan(config, ext_id, sub, plan, now)
                     end
                 end
             end
+
+            local torrent_selected = false
+
+            if config and config.torrent_mode == "selected" then
+                for _, cfg in ipairs(config.torrent_servers or {}) do
+                    if tostring(cfg) == tostring(row.section) then
+                        torrent_selected = true
+                        break
+                    end
+                end
+            end
+
+            if torrent_selected then
+                for _, list_name in ipairs({
+                    "torrent_tcp",
+                    "torrent_udp"
+                }) do
+                    local tag =
+                        list_name .. "@balancer_outbound:" .. row.section
+
+                    pending_runtime_rebuilds[tag] = {
+                        tag = tag,
+                        list_name = list_name,
+                        cfg = row.section,
+                        phase = "check",
+                        last_log = 0
+                    }
+                end
+            end
+
         end
     end
 
@@ -6390,6 +6553,8 @@ local function heartbeat()
     FAILOVER_LIVE_CONFIRM = config.failover_live_confirm
     SUBSCRIPTION_DEAD_CONFIRM = config.subscription_dead_confirm
     SUBSCRIPTION_LIVE_CONFIRM = config.subscription_live_confirm
+
+    reconcile_torrent_outbounds(config)
 
     process_pending_runtime_rebuilds(os.time())
     process_pending_runtime_removals(os.time())

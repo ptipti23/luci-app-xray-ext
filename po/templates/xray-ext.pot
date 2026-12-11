@@ -274,6 +274,9 @@ msgstr ""
 msgid "When enabled, subscription URLs are fetched by the xrayext system user (UID 666), which is excluded from Xray transparent proxying. This keeps updates working when VPN tunnels are unavailable."
 msgstr ""
 
+msgid "The dedicated subscription downloader account is not installed correctly. Reinstall Xray Extender and try again."
+msgstr ""
+
 msgid "Next retry in %s."
 msgstr ""
 
@@ -284,4 +287,61 @@ msgid "Waiting subscriptions: %d."
 msgstr ""
 
 msgid "Failed attempts: %d."
+msgstr ""
+
+msgid "Direct"
+msgstr ""
+
+msgid "Download"
+msgstr ""
+
+msgid "Upload"
+msgstr ""
+
+msgid "Torrent TCP"
+msgstr ""
+
+msgid "Torrent UDP"
+msgstr ""
+
+msgid "Configure the following settings in your BitTorrent client:"
+msgstr ""
+
+msgid "Settings - Connection"
+msgstr ""
+
+msgid "Incoming connections port: %d"
+msgstr ""
+
+msgid "Disable random port on startup."
+msgstr ""
+
+msgid "Settings - Advanced"
+msgstr ""
+
+msgid "net.outgoing_port: %d"
+msgstr ""
+
+msgid "net.outgoing_max_port: %d"
+msgstr ""
+
+msgid "Options - Connection"
+msgstr ""
+
+msgid "Port used for incoming connections: %d"
+msgstr ""
+
+msgid "Use a fixed port (do not use Random)."
+msgstr ""
+
+msgid "Options - Advanced"
+msgstr ""
+
+msgid "Outgoing ports (Min): %d"
+msgstr ""
+
+msgid "Outgoing ports (Max): %d"
+msgstr ""
+
+msgid "Restart your BitTorrent client after changing these settings."
 msgstr ""

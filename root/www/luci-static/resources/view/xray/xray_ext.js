@@ -24,6 +24,12 @@ var backup_tcp_v6 = [];
 var backup_udp_v4 = [];
 var backup_udp_v6 = [];
 
+var torrent_mode = 'off';
+var torrent_servers = [];
+var torrent_incoming_port = 42000;
+var torrent_outgoing_port_start = 41000;
+var torrent_outgoing_port_end = 41999;
+
 var subscriptionNames = {};
 var subscriptionRoles = {};
 var subscriptionMetadata = {};
@@ -46,20 +52,183 @@ var manualRefreshAwaitingStatus = false;
 var manualRefreshPollStarted = false;
 var manualRefreshPreviousStatus = null;
 var pendingChanges = {
-	xrayCore: false,
-	xrayExt: false
+    xrayCore: false,
+    xrayExt: {
+        backup: false,
+        torrent: false
+    }
 };
 
 var BALANCER_POLL_INTERVAL = 5;
 /* Current-selection tags are comparatively expensive: each xray CLI call costs ~0.4 s on this router. */
 /* Query one balancer per cycle; four balancers are refreshed every ~20 seconds. */
 var BALANCER_SELECTION_POLL_INTERVAL = 5;
-var balancerCurrentTags = [ null, null, null, null ];
+var balancerCurrentTags = [ null, null, null, null, null, null ];
 var balancerCurrentTagsPromise = null;
 var balancerCurrentTagIndex = 0;
 var balancerFastRefreshPromise = null;
 /* Set during render from the existing IPv6 availability check. */
 var ipv6_enabled = false;
+
+
+/* =========================================================
+ * Раздел: Генератор custom_configuration_hook
+ * =========================================================
+ */
+
+function buildCustomConfigurationHook(settings) {
+
+    var sourcePort =
+        settings.torrent_outgoing_port_start +
+        '-' +
+        settings.torrent_outgoing_port_end +
+        ',' +
+        settings.torrent_incoming_port;
+
+	var selectedTorrentServers = Array.isArray(torrent_servers)
+	    ? torrent_servers.slice()
+	    : [];
+
+    var lines = [
+
+        'return function(config) {',
+
+        '    /* Observatory probe interval */',
+        '    if (type(config.observatory) == "object") {',
+        '        config.observatory.probeInterval = "1s";',
+        '    }',
+
+        '    /* Built-in balancer fallback */',
+        '    if (type(config.routing) == "object" &&',
+        '        type(config.routing.balancers) == "array") {',
+
+        '        let managed_balancers = {',
+        '            tcp_outbound_v4: true,',
+        '            udp_outbound_v4: true,',
+        '            tcp_outbound_v6: true,',
+        '            udp_outbound_v6: true',
+        '        };',
+
+        '        for (let balancer in config.routing.balancers) {',
+        '            if (managed_balancers[balancer.tag]) {',
+        '                balancer.fallbackTag = "blackhole_outbound";',
+        '            }',
+        '        }',
+        '    }'
+    ];
+
+    if (settings.torrent_mode === 'direct') {
+
+        lines.push(
+            '',
+            '    /* BitTorrent direct routing */',
+            '    if (type(config.routing) != "object")',
+            '        config.routing = {};',
+            '',
+            '    if (type(config.routing.rules) != "array")',
+            '        config.routing.rules = [];',
+            '',
+            '    unshift(config.routing.rules, {',
+            '        type: "field",',
+            '        ruleTag: "torrent",',
+            '        inboundTag: [',
+            '            "tproxy_tcp_inbound_v4",',
+            '            "tproxy_udp_inbound_v4",',
+            '            "tproxy_tcp_inbound_v6",',
+            '            "tproxy_udp_inbound_v6"',
+            '        ],',
+            '        network: "tcp,udp",',
+            '        sourcePort: ' + JSON.stringify(sourcePort) + ',',
+            '        outboundTag: "direct"',
+            '    });'
+        );
+    }
+
+
+    if (settings.torrent_mode === 'selected') {
+
+        var strategy = uci.get_first(
+            'xray_core',
+            'general',
+            'general_balancer_strategy'
+        ) || 'random';
+
+        lines.push(
+            '',
+            '    /* BitTorrent selected servers */',
+            '    if (type(config.routing) != "object")',
+            '        config.routing = {};',
+            '',
+            '    if (type(config.routing.balancers) != "array")',
+            '        config.routing.balancers = [];',
+            '',
+            '    /* Torrent TCP balancer */',
+            '    push(config.routing.balancers, {',
+            '        tag: "torrent_tcp",',
+            '        selector: ["torrent_tcp@balancer_outbound:"],',
+            '        strategy: { type: ' + JSON.stringify(strategy) + ' },',
+            '        fallbackTag: "blackhole_outbound"',
+            '    });',
+            '',
+            '    /* Torrent UDP balancer */',
+            '    push(config.routing.balancers, {',
+            '        tag: "torrent_udp",',
+            '        selector: ["torrent_udp@balancer_outbound:"],',
+            '        strategy: { type: ' + JSON.stringify(strategy) + ' },',
+            '        fallbackTag: "blackhole_outbound"',
+            '    });',
+            '',
+            '    /* Add Torrent balancers to Observatory */',
+            '    if (type(config.observatory) == "object") {',
+            '        if (type(config.observatory.subjectSelector) != "array")',
+            '            config.observatory.subjectSelector = [];',
+            '',
+            '        push(config.observatory.subjectSelector,',
+            '            "torrent_tcp@balancer_outbound",',
+            '            "torrent_udp@balancer_outbound"',
+            '        );',
+            '    }',
+            '',
+            '    /* Ensure routing rules array */',
+            '    if (type(config.routing.rules) != "array")',
+            '        config.routing.rules = [];',
+            '',
+            '    /* BitTorrent TCP routing */',
+            '    unshift(config.routing.rules, {',
+            '        type: "field",',
+            '        inboundTag: [',
+            '            "tproxy_tcp_inbound_v4",',
+            '            "tproxy_tcp_inbound_v6"',
+            '        ],',
+            '        network: "tcp",',
+            '        sourcePort: ' + JSON.stringify(sourcePort) + ',',
+            '        balancerTag: "torrent_tcp"',
+            '    });',
+            '',
+            '    /* BitTorrent UDP routing */',
+            '    unshift(config.routing.rules, {',
+            '        type: "field",',
+            '        inboundTag: [',
+            '            "tproxy_udp_inbound_v4",',
+            '            "tproxy_udp_inbound_v6"',
+            '        ],',
+            '        network: "udp",',
+            '        sourcePort: ' + JSON.stringify(sourcePort) + ',',
+            '        balancerTag: "torrent_udp"',
+            '    });'
+        );
+    }
+
+
+    lines.push(
+        '',
+        '    return config;',
+        '};'
+    );
+
+    return lines.join('\n');
+}
+
 
 /* =========================================================
  * Раздел: Дополнительные стили
@@ -1622,6 +1791,45 @@ console.log('backup_udp_v4', backup_udp_v4);
 
 
 /* =========================================================
+ * Раздел: Чекбокс BitTorrent
+ * =========================================================
+ */
+
+function mkTorrentBox(server) {
+
+    var cb = E('input', {
+        'type': 'checkbox',
+        'class': 'xray-ext-server-cb'
+    });
+
+    var cfg = server['.name'];
+
+    cb.checked = torrent_servers.indexOf(cfg) !== -1;
+
+    cb.addEventListener('change', function() {
+
+        var pos = torrent_servers.indexOf(cfg);
+
+        if (cb.checked) {
+            if (pos === -1)
+                torrent_servers.push(cfg);
+        }
+        else {
+            if (pos !== -1)
+                torrent_servers.splice(pos, 1);
+        }
+
+        console.log(
+            '[Torrent] Selected servers:',
+            JSON.stringify(torrent_servers)
+        );
+    });
+
+    return cb;
+}
+
+
+/* =========================================================
  * Раздел: Применение настроек резолва ко всем серверам
  * =========================================================
  */
@@ -1731,7 +1939,11 @@ function collectChanges() {
 
     pendingChanges.xrayCore = saveCfgLists();
 
-    pendingChanges.xrayExt = hasBackupCfgChanges();
+    pendingChanges.xrayExt.backup =
+        hasBackupCfgChanges();
+
+    pendingChanges.xrayExt.torrent =
+        hasTorrentCfgChanges();
 
     console.log(
         'Pending changes:',
@@ -1771,6 +1983,37 @@ function hasBackupCfgChanges() {
         'tcp_v6=', !sameArray(saved_backup_tcp_v6, backup_tcp_v6),
         'udp_v4=', !sameArray(saved_backup_udp_v4, backup_udp_v4),
         'udp_v6=', !sameArray(saved_backup_udp_v6, backup_udp_v6),
+        '=>', changed
+    );
+
+    return changed;
+}
+
+
+/* =========================================================
+ * Раздел: Оценка изменений в серверах торрентов
+ * =========================================================
+ */
+ 
+function hasTorrentCfgChanges() {
+
+    var saved_torrent_servers = normalizeList(
+        uci.get_first(
+            'xray_ext',
+            'general',
+            'torrent_servers'
+        )
+    );
+
+    var changed = !sameArray(
+        saved_torrent_servers,
+        torrent_servers
+    );
+
+    console.log(
+        '[Torrent changes]',
+        'saved=', JSON.stringify(saved_torrent_servers),
+        'current=', JSON.stringify(torrent_servers),
         '=>', changed
     );
 
@@ -1822,6 +2065,7 @@ console.log('save_cfg_tcp_v4', save_cfg_tcp_v4);
 
 	return changed;
 }
+
 
 /* ============================================================
  * Сохранение backup_* в xray_ext
@@ -1935,6 +2179,44 @@ console.log(
     }
 }
 
+
+/* ============================================================
+ * Сохранение torrent_* в xray_ext
+ * ============================================================
+ */
+
+function saveTorrentCfgList() {
+
+    var saved_torrent_servers = normalizeList(
+        uci.get_first(
+            'xray_ext',
+            'general',
+            'torrent_servers'
+        )
+    );
+
+    if (
+        !sameArray(
+            saved_torrent_servers,
+            torrent_servers
+        )
+    ) {
+
+        console.log(
+            '[Torrent SET]',
+            JSON.stringify(torrent_servers)
+        );
+
+        uci.set_first(
+            'xray_ext',
+            'general',
+            'torrent_servers',
+            torrent_servers.length ? torrent_servers : null
+        );
+    }
+}
+
+
 /* =========================================================
  * Раздел: Опрос балансировщиков
  * =========================================================
@@ -2023,13 +2305,14 @@ function refreshBalancerServerSections(runtimeCfg) {
             if (lastBalancerPollData &&
                 Number(lastBalancerPollData.runtimeCfg.generation || 0) === generation &&
                 document.getElementById('xray-ext-balancers')) {
-                renderBalancerTables(
-                    document.getElementById('xray-ext-balancers'),
-                    lastBalancerPollData.runtimeCfg,
-                    lastBalancerPollData.observatory,
-                    lastBalancerPollData.currentTags,
-                    sections
-                );
+				renderBalancerTables(
+				    document.getElementById('xray-ext-balancers'),
+				    lastBalancerPollData.runtimeCfg,
+				    lastBalancerPollData.observatory,
+				    lastBalancerPollData.currentTags,
+				    sections,
+				    lastBalancerPollData.stats
+				);
             }
 
             return sections;
@@ -2054,11 +2337,33 @@ function refreshBalancerCurrentTags() {
     if (balancerCurrentTagsPromise)
         return balancerCurrentTagsPromise;
 
+    var statsOutbound =
+        lastBalancerPollData &&
+        lastBalancerPollData.stats &&
+        lastBalancerPollData.stats.outbound
+            ? lastBalancerPollData.stats.outbound
+            : {};
+
+    var outboundTags = Object.keys(statsOutbound);
+
+    var torrentTcpActive = outboundTags.some(function(tag) {
+        return tag.indexOf('torrent_tcp@balancer_outbound:') === 0;
+    });
+
+    var torrentUdpActive = outboundTags.some(function(tag) {
+        return tag.indexOf('torrent_udp@balancer_outbound:') === 0;
+    });
+
+    if (!torrentTcpActive)
+        balancerCurrentTags[4] = null;
+
+    if (!torrentUdpActive)
+        balancerCurrentTags[5] = null;
+
     /*
-     * One expensive `bi` request per cycle. Skip IPv6 balancers entirely
-     * when the page's existing availability check says IPv6 is disabled.
-     * Keep stable indexes because renderBalancerTables expects:
-     * TCP v4 = 0, TCP v6 = 1, UDP v4 = 2, UDP v6 = 3.
+     * Одна операция GetBalancerInfo за цикл.
+     * Первые четыре позиции — обычные балансировщики.
+     * Позиции 4 и 5 — Torrent TCP и Torrent UDP.
      */
     var balancerTags = [
         { tag: 'tcp_outbound_v4', index: 0 }
@@ -2072,30 +2377,50 @@ function refreshBalancerCurrentTags() {
     if (ipv6_enabled)
         balancerTags.push({ tag: 'udp_outbound_v6', index: 3 });
 
-    var entry = balancerTags[balancerCurrentTagIndex % balancerTags.length];
-    balancerCurrentTagIndex = (balancerCurrentTagIndex + 1) % balancerTags.length;
+    if (torrentTcpActive)
+        balancerTags.push({ tag: 'torrent_tcp', index: 4 });
+
+    if (torrentUdpActive)
+        balancerTags.push({ tag: 'torrent_udp', index: 5 });
+
+    if (!balancerTags.length)
+        return Promise.resolve(balancerCurrentTags.slice());
+
+    var entry =
+        balancerTags[balancerCurrentTagIndex % balancerTags.length];
+
+    balancerCurrentTagIndex =
+        (balancerCurrentTagIndex + 1) % balancerTags.length;
 
     balancerCurrentTagsPromise = getBalancerInfo(entry.tag)
         .then(function(tag) {
             balancerCurrentTags[entry.index] = tag;
 
-            /* Update the visible current-selection marker as soon as this result arrives. */
-            var container = document.getElementById('xray-ext-balancers');
+            var container =
+                document.getElementById('xray-ext-balancers');
+
             if (container && lastBalancerPollData) {
-                lastBalancerPollData.currentTags = balancerCurrentTags.slice();
+                lastBalancerPollData.currentTags =
+                    balancerCurrentTags.slice();
+
                 renderBalancerTables(
                     container,
                     lastBalancerPollData.runtimeCfg,
                     lastBalancerPollData.observatory,
                     lastBalancerPollData.currentTags,
-                    balancerServerSections || uci.sections('xray_core', 'servers')
+                    balancerServerSections || uci.sections('xray_core', 'servers'),
+                    lastBalancerPollData.stats
                 );
             }
 
             return balancerCurrentTags.slice();
         })
         .catch(function(err) {
-            console.warn('[Balancer] Cannot refresh current selection; keeping last known state:', err);
+            console.warn(
+                '[Balancer] Cannot refresh current selection; keeping last known state:',
+                err
+            );
+
             return balancerCurrentTags.slice();
         })
         .finally(function() {
@@ -2109,39 +2434,49 @@ function refreshBalancerFastData(container) {
     if (balancerFastRefreshPromise)
         return balancerFastRefreshPromise;
 
-    /* The first call may happen before LuCI inserts the container into the DOM. */
     balancerFastRefreshPromise = Promise.all([
         getLiveBalancerRuntimeCfg(),
         getObservatory()
     ])
         .then(function(data) {
-            var target = document.getElementById('xray-ext-balancers') || container;
+            var target =
+                document.getElementById('xray-ext-balancers') || container;
+
             if (!target)
                 return;
 
             var runtimeCfg = data[0];
+
+            // Разделяем ответ /debug/vars на две независимые части.
+            var observatory = data[1].observatory || {};
+            var stats = data[1].stats || {};
+
             var currentTags = balancerCurrentTags.slice();
 
             lastBalancerPollData = {
                 runtimeCfg: runtimeCfg,
-                observatory: data[1],
+                observatory: observatory,
+                stats: stats,
                 currentTags: currentTags
             };
 
-            /* The frequent path only reads the small snapshot and observatory metrics. */
             renderBalancerTables(
                 target,
                 runtimeCfg,
-                data[1],
+                observatory,
                 currentTags,
-                balancerServerSections || uci.sections('xray_core', 'servers')
+                balancerServerSections ||
+                    uci.sections('xray_core', 'servers'),
+                stats
             );
 
-            /* Fetch the larger UCI metadata only when snapshot generation changes. */
             refreshBalancerServerSections(runtimeCfg);
         })
         .catch(function(err) {
-            console.warn('[Balancer] Fast refresh failed; keeping the last rendered state:', err);
+            console.warn(
+                '[Balancer] Fast refresh failed; keeping the last rendered state:',
+                err
+            );
         })
         .finally(function() {
             balancerFastRefreshPromise = null;
@@ -2163,7 +2498,8 @@ function startBalancerPolling(container) {
             balancerRuntimeCfg,
             {},
             balancerCurrentTags.slice(),
-            balancerServerSections || uci.sections('xray_core', 'servers')
+            balancerServerSections || uci.sections('xray_core', 'servers'),
+		    {}
         );
     }
 
@@ -2183,40 +2519,377 @@ function startBalancerPolling(container) {
     }, BALANCER_SELECTION_POLL_INTERVAL);
 }
 
-function renderBalancerTables(container, runtimeCfg, observatory, currentTags, sections) {
+function formatTrafficBytes(value) {
+    var bytes = Number(value);
+
+    if (!isFinite(bytes) || bytes < 0)
+        bytes = 0;
+
+    if (bytes < 1024)
+        return Math.round(bytes) + ' B';
+
+    var units = [ 'KB', 'MB', 'GB', 'TB', 'PB' ];
+    var unit = -1;
+
+    while (bytes >= 1024 && unit < units.length - 1) {
+        bytes /= 1024;
+        unit++;
+    }
+
+    var decimals = bytes >= 100 ? 0 : bytes >= 10 ? 1 : 2;
+
+    return bytes.toFixed(decimals) + ' ' + units[unit];
+}
+
+
+function getOutboundTraffic(outboundStats, prefix, exactTag) {
+    var result = {
+        available: !!outboundStats && typeof outboundStats === 'object',
+        downlink: 0,
+        uplink: 0
+    };
+
+    if (!result.available)
+        return result;
+
+    Object.keys(outboundStats).forEach(function(tag) {
+        var matches = exactTag
+            ? tag === prefix
+            : tag.indexOf(prefix) === 0;
+
+        if (!matches)
+            return;
+
+        var item = outboundStats[tag] || {};
+
+        result.downlink += Number(item.downlink) || 0;
+        result.uplink += Number(item.uplink) || 0;
+    });
+
+    return result;
+}
+
+
+
+
+function renderTrafficGroup(
+    title,
+    outboundStats,
+    prefix,
+    exactTag,
+    currentTag,
+    sections,
+    showSelection,
+    observatory
+) {
+    var section = E('div', { 'class': 'cbi-section' });
+
+    section.appendChild(E('h3', {}, title));
+
+    var isDirect = exactTag === true;
+    var tags = [];
+
+    if (isDirect) {
+        tags.push(prefix);
+    }
+    else {
+        var tagMap = {};
+
+        function collectTags(source) {
+            Object.keys(source || {}).forEach(function(tag) {
+                if (tag.indexOf(prefix) === 0)
+                    tagMap[tag] = true;
+            });
+        }
+
+        collectTags(outboundStats);
+        collectTags(observatory);
+
+        if (currentTag && currentTag.indexOf(prefix) === 0)
+            tagMap[currentTag] = true;
+
+        tags = Object.keys(tagMap).sort();
+    }
+
+    var columns = isDirect
+        ? [
+            _('Server'),
+            _('Ping'),
+            _('Download'),
+            _('Upload')
+        ]
+        : [
+            _('Subscription'),
+            _('Server'),
+            _('Ping'),
+            _('Download'),
+            _('Upload'),
+            _('Status')
+        ];
+
+    var table = E('table', {
+        'class': 'table cbi-section-table'
+    });
+
+    var thead = E('thead');
+    var header = E('tr', { 'class': 'tr table-titles' });
+
+    columns.forEach(function(label) {
+        header.appendChild(E('th', { 'class': 'th' }, label));
+    });
+
+    thead.appendChild(header);
+    table.appendChild(thead);
+
+    var tbody = E('tbody');
+    var aliveCount = 0;
+
+    tags.forEach(function(tag) {
+        var cfg = isDirect ? null : getBalancerCfg(tag);
+        var server = cfg ? findServerByCfg(sections || [], cfg) : null;
+
+        var subscriptionName = _('Manual');
+
+        if (server && server.ext_id && subscriptionNames[server.ext_id])
+            subscriptionName = subscriptionNames[server.ext_id];
+
+        var serverName = isDirect
+            ? _('Direct')
+            : (server && server.alias ? server.alias : (cfg || tag));
+
+        var isCurrent =
+            !isDirect &&
+            showSelection &&
+            currentTag &&
+            (
+                tag === currentTag ||
+                (cfg && cfg === getBalancerCfg(currentTag))
+            );
+
+        var obs = observatory && observatory[tag];
+        var traffic = getOutboundTrafficForTag(outboundStats, tag);
+
+        var ping = '—';
+        var status = '—';
+
+        if (obs && obs.delay !== undefined && obs.delay < 99999999)
+            ping = String(obs.delay) + ' ms';
+
+        if (!isDirect) {
+            if (!obs) {
+                status = _('No data');
+            }
+            else if (obs.alive === true) {
+                status = _('Alive');
+                aliveCount++;
+            }
+            else if (obs.delay !== undefined && obs.delay >= 99999999) {
+                status = _('Unavailable');
+            }
+            else {
+                status = _('No data');
+            }
+        }
+
+        var row = E('tr', { 'class': 'tr' });
+
+        if (!isDirect) {
+            row.appendChild(
+                E('td', { 'class': 'td' }, subscriptionName)
+            );
+        }
+
+        row.appendChild(
+            E(
+                'td',
+                { 'class': 'td' },
+                E('strong', {},
+                    serverName + (isCurrent ? '  ← ' + _('In use') : '')
+                )
+            )
+        );
+
+        row.appendChild(
+            E('td', { 'class': 'td' }, ping)
+        );
+
+        row.appendChild(
+            E('td', { 'class': 'td' },
+                traffic.downlinkAvailable
+                    ? formatTrafficBytes(traffic.downlink)
+                    : '—'
+            )
+        );
+
+        row.appendChild(
+            E('td', { 'class': 'td' },
+                traffic.uplinkAvailable
+                    ? formatTrafficBytes(traffic.uplink)
+                    : '—'
+            )
+        );
+
+        if (!isDirect) {
+            row.appendChild(
+                E('td', { 'class': 'td' }, status)
+            );
+        }
+
+        tbody.appendChild(row);
+    });
+
+    if (!tags.length) {
+        tbody.appendChild(
+            E(
+                'tr',
+                { 'class': 'tr' },
+                E(
+                    'td',
+                    {
+                        'class': 'td',
+                        'colspan': columns.length
+                    },
+                    '—'
+                )
+            )
+        );
+    }
+
+    table.appendChild(tbody);
+
+    if (!isDirect) {
+        section.appendChild(
+            E(
+                'div',
+                { 'class': 'cbi-section-descr' },
+                _('Active: %s, alive: %s').format(
+                    tags.length,
+                    aliveCount
+                )
+            )
+        );
+    }
+
+    section.appendChild(table);
+
+    return section;
+}
+
+
+
+
+function renderBalancerTables(
+    container,
+    runtimeCfg,
+    observatory,
+    currentTags,
+    sections,
+    stats
+) {
     var content = E('div');
+
+    observatory = observatory || {};
+    currentTags = currentTags || [];
+
+    var outboundStats =
+        stats && stats.outbound
+            ? stats.outbound
+            : {};
 
     content.appendChild(
         renderBalancerGroup(
-            'tcp_balancer_v4', _('TCP v4'), runtimeCfg.tcp_v4,
-            observatory, sections, getBalancerCfg(currentTags[0])
+            'tcp_balancer_v4',
+            _('TCP v4'),
+            runtimeCfg.tcp_v4,
+            observatory,
+            sections,
+            getBalancerCfg(currentTags[0]),
+            outboundStats
         )
     );
 
     if (runtimeCfg.tcp_v6.length) {
         content.appendChild(
             renderBalancerGroup(
-                'tcp_balancer_v6', _('TCP v6'), runtimeCfg.tcp_v6,
-                observatory, sections, getBalancerCfg(currentTags[1])
+                'tcp_balancer_v6',
+                _('TCP v6'),
+                runtimeCfg.tcp_v6,
+                observatory,
+                sections,
+                getBalancerCfg(currentTags[1]),
+                outboundStats
             )
         );
     }
 
     content.appendChild(
         renderBalancerGroup(
-            'udp_balancer_v4', _('UDP v4'), runtimeCfg.udp_v4,
-            observatory, sections, getBalancerCfg(currentTags[2])
+            'udp_balancer_v4',
+            _('UDP v4'),
+            runtimeCfg.udp_v4,
+            observatory,
+            sections,
+            getBalancerCfg(currentTags[2]),
+            outboundStats
         )
     );
 
     if (runtimeCfg.udp_v6.length) {
         content.appendChild(
             renderBalancerGroup(
-                'udp_balancer_v6', _('UDP v6'), runtimeCfg.udp_v6,
-                observatory, sections, getBalancerCfg(currentTags[3])
+                'udp_balancer_v6',
+                _('UDP v6'),
+                runtimeCfg.udp_v6,
+                observatory,
+                sections,
+                getBalancerCfg(currentTags[3]),
+                outboundStats
             )
         );
     }
+
+
+    if (torrent_mode === 'selected') {
+        content.appendChild(
+            renderTrafficGroup(
+                _('Torrent TCP'),
+                outboundStats,
+                'torrent_tcp@balancer_outbound:',
+                false,
+                currentTags[4],
+                sections,
+                true,
+                observatory
+            )
+        );
+
+        content.appendChild(
+            renderTrafficGroup(
+                _('Torrent UDP'),
+                outboundStats,
+                'torrent_udp@balancer_outbound:',
+                false,
+                currentTags[5],
+                sections,
+                true,
+                observatory
+            )
+        );
+    }
+
+
+    content.appendChild(
+        renderTrafficGroup(
+            _('Direct'),
+            outboundStats,
+            'direct',
+            true,
+            null,
+            sections,
+            false,
+            observatory
+        )
+    );
 
     dom.content(container, content);
 }
@@ -2256,17 +2929,29 @@ function getObservatory() {
 
             if (res.code !== 0) {
                 console.error('Observatory wget error:', res.stderr || res.stdout);
-                return {};
+
+                return {
+                    observatory: {},
+                    stats: {}
+                };
             }
 
             try {
                 var vars = JSON.parse(res.stdout);
-                return vars.observatory || {};
+
+                return {
+                    observatory: vars.observatory || {},
+                    stats: vars.stats || {}
+                };
             }
             catch (e) {
-                console.error('Cannot parse Observatory data:', e);
+                console.error('Cannot parse Xray metrics:', e);
                 console.error('Raw debug/vars:', res.stdout);
-                return {};
+
+                return {
+                    observatory: {},
+                    stats: {}
+                };
             }
         });
 }
@@ -2324,31 +3009,76 @@ function findServerByCfg(sections, cfg) {
     return null;
 }
 
+
+function getOutboundTrafficForTag(outboundStats, tag) {
+    var item = outboundStats && outboundStats[tag];
+
+    if (!item) {
+        return {
+            downlinkAvailable: false,
+            uplinkAvailable: false,
+            downlink: 0,
+            uplink: 0
+        };
+    }
+
+    var downlink = Number(item.downlink);
+    var uplink = Number(item.uplink);
+
+    var downlinkAvailable =
+        item.downlink !== undefined &&
+        item.downlink !== null &&
+        isFinite(downlink);
+
+    var uplinkAvailable =
+        item.uplink !== undefined &&
+        item.uplink !== null &&
+        isFinite(uplink);
+
+    return {
+        downlinkAvailable: downlinkAvailable,
+        uplinkAvailable: uplinkAvailable,
+        downlink: downlinkAvailable ? downlink : 0,
+        uplink: uplinkAvailable ? uplink : 0
+    };
+}
+
+
 /* =========================================================
  * Раздел: Отрисовка группы балансировщика
  * =========================================================
  */
 
-function renderBalancerGroup(listName, title, cfgList, observatory, sections, currentCfg) {
-
+function renderBalancerGroup(
+    listName,
+    title,
+    cfgList,
+    observatory,
+    sections,
+    currentCfg,
+    outboundStats
+) {
     var section = E('div', { 'class': 'cbi-section' });
 
     section.appendChild(
         E('h3', {}, title)
     );
 
-    var table = E('table', { 'class': 'table cbi-section-table' });
+    var table = E('table', {
+        'class': 'table cbi-section-table'
+    });
 
     var thead = E('thead');
-
     var header = E('tr', { 'class': 'tr table-titles' });
 
-    [
-		_('Subscription'),
-		_('Server'),
-		_('Ping'),
-		_('Status')
-    ].forEach(function(title) {
+	[
+	    _('Subscription'),
+	    _('Server'),
+	    _('Ping'),
+	    _('Download'),
+	    _('Upload'),
+	    _('Status')
+	].forEach(function(title) {
         header.appendChild(
             E('th', { 'class': 'th' }, title)
         );
@@ -2358,20 +3088,19 @@ function renderBalancerGroup(listName, title, cfgList, observatory, sections, cu
     table.appendChild(thead);
 
     var tbody = E('tbody');
-
     var aliveCount = 0;
 
-    cfgList.forEach(function(cfg) {
-
-        var server = findServerByCfg(sections, cfg);
+    (cfgList || []).forEach(function(cfg) {
+        var server = findServerByCfg(sections || [], cfg);
 
         var subscriptionName = _('Manual');
 
         if (server && server.ext_id && subscriptionNames[server.ext_id])
             subscriptionName = subscriptionNames[server.ext_id];
-        var tag = listName + '@balancer_outbound:' + cfg;
 
-        var obs = observatory[tag];
+        var tag = listName + '@balancer_outbound:' + cfg;
+        var obs = observatory && observatory[tag];
+        var traffic = getOutboundTrafficForTag(outboundStats, tag);
 
         var row = E('tr', { 'class': 'tr' });
 
@@ -2379,7 +3108,10 @@ function renderBalancerGroup(listName, title, cfgList, observatory, sections, cu
             E('td', { 'class': 'td' }, subscriptionName)
         );
 
-        var serverName = server && server.alias ? server.alias : cfg;
+        var serverName =
+            server && server.alias
+                ? server.alias
+                : cfg;
 
         var isCurrent = (cfg === currentCfg);
 
@@ -2406,19 +3138,39 @@ function renderBalancerGroup(listName, title, cfgList, observatory, sections, cu
 
         var status;
 
-		if (!obs)
-		    status = _('No data');
+        if (!obs) {
+            status = _('No data');
+        }
+        else if (obs.alive === true) {
+            status = _('Alive');
+            aliveCount++;
+        }
+        else if (obs.delay !== undefined && obs.delay >= 99999999) {
+            status = _('Unavailable');
+        }
+        else {
+            status = _('No data');
+        }
 
-		else if (obs.alive === true) {
-		    status = _('Alive');
-		    aliveCount++;
-		}
+        row.appendChild(
+            E(
+                'td',
+                { 'class': 'td' },
+                traffic.downlinkAvailable
+                    ? formatTrafficBytes(traffic.downlink)
+                    : '—'
+            )
+        );
 
-		else if (obs.delay !== undefined && obs.delay >= 99999999)
-		    status = _('Unavailable');
-
-		else
-		    status = _('No data');
+        row.appendChild(
+            E(
+                'td',
+                { 'class': 'td' },
+                traffic.uplinkAvailable
+                    ? formatTrafficBytes(traffic.uplink)
+                    : '—'
+            )
+        );
 
         row.appendChild(
             E('td', { 'class': 'td' }, status)
@@ -2433,7 +3185,10 @@ function renderBalancerGroup(listName, title, cfgList, observatory, sections, cu
         E(
             'div',
             { 'class': 'cbi-section-descr' },
-            _('Active: %s, alive: %s').format(cfgList.length, aliveCount)
+            _('Active: %s, alive: %s').format(
+                (cfgList || []).length,
+                aliveCount
+            )
         )
     );
 
@@ -2482,7 +3237,7 @@ return view.extend({
     render: function(data) {
 
         addCustomStyles();
-console.log(data);
+//console.log(data);
         var m, s, o;
 
         var odhcpd = data[2];
@@ -2515,6 +3270,29 @@ console.log(data);
         balancerRuntimeCfg = cloneRuntimeCfg(runtimeCfg);
         balancerServerSections = uci.sections('xray_core', 'servers');
         balancerServerSectionsGeneration = Number(runtimeCfg.generation || 0);
+
+        /* =========================================================
+         * Раздел: Torrents
+         * =========================================================
+         */
+
+		torrent_mode = uci.get_first('xray_ext', 'general', 'torrent_mode') || 'off';
+
+		torrent_servers = normalizeList(
+		    uci.get_first('xray_ext', 'general', 'torrent_servers')
+		).slice();
+
+		torrent_incoming_port = Number(
+		    uci.get_first('xray_ext', 'general', 'torrent_incoming_port') || 42000
+		);
+
+		torrent_outgoing_port_start = Number(
+		    uci.get_first('xray_ext', 'general', 'torrent_outgoing_port_start') || 41000
+		);
+
+		torrent_outgoing_port_end = Number(
+		    uci.get_first('xray_ext', 'general', 'torrent_outgoing_port_end') || 41999
+		);
 
         /* =========================================================
          * Раздел: IPv6
@@ -2561,15 +3339,116 @@ console.log(data);
 
             collectChanges();
 
-            if (pendingChanges.xrayExt) {
-                console.log(
-                    '[Save] staging xray_ext backup lists'
-                );
+			if (pendingChanges.xrayExt.backup) {
+			    console.log('[Save] staging xray_ext backup lists');
+			    saveBackupCfgLists();
+			}
 
-                saveBackupCfgLists();
-            }
+			if (pendingChanges.xrayExt.torrent) {
+			    console.log('[Save] staging xray_ext torrent settings');
+			    saveTorrentCfgList();
+			}
 
             return originalSave(function() {
+
+
+                /* -----------------------------------------
+                 * Generate custom_configuration_hook
+                 * -----------------------------------------
+                 */
+
+                function readHookPort(option, fallback) {
+                    var value = uci.get_first(
+                        'xray_ext',
+                        'general',
+                        option
+                    );
+
+                    var port = Number(value);
+
+                    if (
+                        !isFinite(port) ||
+                        Math.floor(port) !== port ||
+                        port < 1024 ||
+                        port > 65535
+                    ) {
+                        return fallback;
+                    }
+
+                    return port;
+                }
+
+                var torrentStart = readHookPort(
+                    'torrent_outgoing_port_start',
+                    41000
+                );
+
+                var torrentEnd = readHookPort(
+                    'torrent_outgoing_port_end',
+                    41999
+                );
+
+                if (torrentStart > torrentEnd) {
+                    console.warn(
+                        '[Hook Builder] Invalid outgoing port range; using defaults'
+                    );
+
+                    torrentStart = 41000;
+                    torrentEnd = 41999;
+                }
+
+                var hookSettings = {
+                    torrent_mode:
+                        uci.get_first(
+                            'xray_ext',
+                            'general',
+                            'torrent_mode'
+                        ) || 'off',
+
+                    torrent_incoming_port: readHookPort(
+                        'torrent_incoming_port',
+                        42000
+                    ),
+
+                    torrent_outgoing_port_start: torrentStart,
+                    torrent_outgoing_port_end: torrentEnd
+                };
+
+                var generatedHook =
+                    buildCustomConfigurationHook(hookSettings);
+
+                var currentHook =
+                    uci.get_first(
+                        'xray_core',
+                        'general',
+                        'custom_configuration_hook'
+                    ) || '';
+
+                if (generatedHook !== currentHook) {
+
+                    uci.set_first(
+                        'xray_core',
+                        'general',
+                        'custom_configuration_hook',
+                        generatedHook
+                    );
+
+                    pendingChanges.xrayCore = true;
+
+                    console.log(
+                        '[Hook Builder] custom_configuration_hook updated'
+                    );
+                }
+                else {
+                    console.log(
+                        '[Hook Builder] custom_configuration_hook unchanged'
+                    );
+                }
+
+                /* -----------------------------------------
+                 * End Hook Builder
+                 * -----------------------------------------
+                 */
 
                 var applyAll =
                     !silent && resolverApplyAllRequested;
@@ -2669,14 +3548,15 @@ console.log(data);
 		             *
 		             * Теперь можно сохранять xray_ext.
 		             */
-		            if (pendingChanges.xrayExt) {
+					if (pendingChanges.xrayExt.backup) {
+					    console.log('[Apply] Saving xray_ext backup lists');
+					    saveBackupCfgLists();
+					}
 
-		                console.log(
-		                    '[Apply] Saving xray_ext backup lists'
-		                );
-
-		                saveBackupCfgLists();
-		            }
+					if (pendingChanges.xrayExt.torrent) {
+					    console.log('[Apply] Saving xray_ext torrent settings');
+					    saveTorrentCfgList();
+					}
 
 
 		            /*
@@ -2714,6 +3594,113 @@ console.log(data);
 		s.tab('servers', _('Servers'));
 		s.tab('resolving', _('Server Discovery'));
 		s.tab('balancers', _('Balancers'));
+		s.tab('torrent', _('BitTorrent'));
+
+
+        /* =========================================================
+         * Раздел: TAB — BitTorrent
+         * =========================================================
+         */
+
+        o = s.taboption(
+            'torrent',
+            form.ListValue,
+            'torrent_mode',
+            _('BitTorrent Routing Mode'),
+            _('Choose how BitTorrent traffic should be routed.')
+        );
+
+        o.value('off', _('Disabled'));
+        o.value('direct', _('Direct connection'));
+        o.value('selected', _('Selected servers'));
+        o.default = 'off';
+        o.rmempty = false;
+
+        o = s.taboption(
+            'torrent',
+            form.Value,
+            'torrent_incoming_port',
+            _('Incoming Port'),
+            _('Incoming listening port configured in the BitTorrent client.')
+        );
+
+        o.datatype = 'range(1024,65535)';
+        o.inputType = 'number';
+        o.default = '42000';
+        o.rmempty = false;
+
+        o = s.taboption(
+            'torrent',
+            form.Value,
+            'torrent_outgoing_port_start',
+            _('Outgoing Port Start'),
+            _('First port in the outgoing connection range.')
+        );
+
+        o.datatype = 'range(1024,65535)';
+        o.inputType = 'number';
+        o.default = '41000';
+        o.rmempty = false;
+
+        o = s.taboption(
+            'torrent',
+            form.Value,
+            'torrent_outgoing_port_end',
+            _('Outgoing Port End'),
+            _('Last port in the outgoing connection range.')
+        );
+
+        o.datatype = 'range(1024,65535)';
+        o.inputType = 'number';
+        o.default = '41999';
+        o.rmempty = false;
+
+        o = s.taboption(
+            'torrent',
+            form.DummyValue,
+            '_torrent_client_help',
+            _('BitTorrent Configuration')
+        );
+
+        o.rawhtml = true;
+
+		o.cfgvalue = function() {
+		    return E('div', {}, [
+		        E('p', {}, _('Configure the following settings in your BitTorrent client:')),
+
+		        E('h4', {}, 'µTorrent'),
+
+		        E('strong', {}, _('Settings - Connection')),
+		        E('ul', {}, [
+		            E('li', {}, _('Incoming connections port: %d').format(torrent_incoming_port)),
+		            E('li', {}, _('Disable random port on startup.'))
+		        ]),
+
+		        E('strong', {}, _('Settings - Advanced')),
+		        E('ul', {}, [
+		            E('li', {}, _('net.outgoing_port: %d').format(torrent_outgoing_port_start)),
+		            E('li', {}, _('net.outgoing_max_port: %d').format(torrent_outgoing_port_end))
+		        ]),
+
+		        E('hr'),
+
+		        E('h4', {}, 'qBittorrent'),
+
+		        E('strong', {}, _('Options - Connection')),
+		        E('ul', {}, [
+		            E('li', {}, _('Port used for incoming connections: %d').format(torrent_incoming_port)),
+		            E('li', {}, _('Use a fixed port (do not use Random).'))
+		        ]),
+
+		        E('strong', {}, _('Options - Advanced')),
+		        E('ul', {}, [
+		            E('li', {}, _('Outgoing ports (Min): %d').format(torrent_outgoing_port_start)),
+		            E('li', {}, _('Outgoing ports (Max): %d').format(torrent_outgoing_port_end))
+		        ]),
+
+		        E('p', {}, _('Restart your BitTorrent client after changing these settings.'))
+		    ]);
+		};
 
 
         /* =========================================================
@@ -2938,6 +3925,8 @@ console.log(data);
                     });
                 });
 
+			var showTorrent = torrent_mode === 'selected';
+
             var table = E('table', { 'class': 'table cbi-section-table' });
 
             var thead = E('thead');
@@ -2967,12 +3956,18 @@ console.log(data);
             if (ipv6_enabled)
                 header.appendChild(E('th', { 'class': 'th' }, _('UDP v6')));
 
+            if (showTorrent)
+                header.appendChild(
+                    E('th', { 'class': 'th' }, _('Torrent'))
+                );
+
             thead.appendChild(header);
             table.appendChild(thead);
 
             var tbody = E('tbody');
             var metadataRowsAdded = {};
-            var columnCount = 8 + (ipv6_enabled ? 2 : 0);
+            var columnCount =
+                8 + (ipv6_enabled ? 2 : 0) + (showTorrent ? 1 : 0);
 
             sortedServers.forEach(function(server) {
 
@@ -3048,6 +4043,16 @@ console.log(data);
                             'td',
                             { 'class': 'td' },
                             mkbox('udp_balancer_v6', cfg_udp_v6, server, indeterminateCgf.udp_v6)
+                        )
+                    );
+                }
+
+                if (showTorrent) {
+                    row.appendChild(
+                        E(
+                            'td',
+                            { 'class': 'td' },
+                            mkTorrentBox(server)
                         )
                     );
                 }
