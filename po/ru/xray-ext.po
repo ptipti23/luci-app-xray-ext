@@ -345,3 +345,45 @@ msgstr "Исходящие порты (максимум): %d"
 
 msgid "Restart your BitTorrent client after changing these settings."
 msgstr "После изменения этих параметров перезапустите BitTorrent-клиент."
+
+msgid "BitTorrent"
+msgstr "Торренты"
+
+msgid "BitTorrent Routing Mode"
+msgstr "Режим маршрутизации BitTorrent-трафика"
+
+msgid "Choose how BitTorrent traffic should be routed."
+msgstr "Выберите, как маршрутизировать BitTorrent-трафик."
+
+msgid "Disabled"
+msgstr "Отключено"
+
+msgid "Direct connection"
+msgstr "Прямое подключение"
+
+msgid "Selected servers"
+msgstr "Выбранные серверы"
+
+msgid "Incoming Port"
+msgstr "Входящий порт"
+
+msgid "Incoming listening port configured in the BitTorrent client."
+msgstr "Порт входящих соединений, настроенный в BitTorrent-клиенте."
+
+msgid "Outgoing Port Start"
+msgstr "Начальный исходящий порт"
+
+msgid "First port in the outgoing connection range."
+msgstr "Первый порт диапазона исходящих соединений."
+
+msgid "Outgoing Port End"
+msgstr "Конечный исходящий порт"
+
+msgid "Last port in the outgoing connection range."
+msgstr "Последний порт диапазона исходящих соединений."
+
+msgid "BitTorrent Configuration"
+msgstr "Настройка BitTorrent-клиента"
+
+msgid "Torrent"
+msgstr "Торрент"

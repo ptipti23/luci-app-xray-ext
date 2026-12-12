@@ -345,3 +345,45 @@ msgstr ""
 
 msgid "Restart your BitTorrent client after changing these settings."
 msgstr ""
+
+msgid "BitTorrent"
+msgstr ""
+
+msgid "BitTorrent Routing Mode"
+msgstr ""
+
+msgid "Choose how BitTorrent traffic should be routed."
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "Direct connection"
+msgstr ""
+
+msgid "Selected servers"
+msgstr ""
+
+msgid "Incoming Port"
+msgstr ""
+
+msgid "Incoming listening port configured in the BitTorrent client."
+msgstr ""
+
+msgid "Outgoing Port Start"
+msgstr ""
+
+msgid "First port in the outgoing connection range."
+msgstr ""
+
+msgid "Outgoing Port End"
+msgstr ""
+
+msgid "Last port in the outgoing connection range."
+msgstr ""
+
+msgid "BitTorrent Configuration"
+msgstr ""
+
+msgid "Torrent"
+msgstr ""
