@@ -5,7 +5,7 @@ local uci = require("uci")
 local ubus = require("ubus")
 local ubus_conn = ubus.connect()
 
-local VERSION = "0.6.0-r1"
+local VERSION = "0.6.0-r2"
 local INTERVAL = 10000
 
 -- Persistent probe outbounds for backup TCP IPv4 subscription health checks.
@@ -170,248 +170,409 @@ local function shell_quote(value)
 end
 
 
--- Subscription HTTP metadata is kept separately from the user-defined name
--- and keyed by ext_id so renaming a subscription does not lose its metadata.
-local SUBSCRIPTION_META_PATH = "/etc/xray_ext/subscription_meta.json"
+-- Subscription metadata is stored inside the xray_ext subscription section.
+-- The old JSON file is kept temporarily for one-time migration and rollback.
+local LEGACY_SUBSCRIPTION_META_PATH =
+    "/etc/xray_ext/subscription_meta.json"
+
 local MAX_ANNOUNCE_LENGTH = 65536
 
-local function read_subscription_metadata_file()
-    local file = io.open(SUBSCRIPTION_META_PATH, "r")
+local SUBSCRIPTION_META_FIELDS = {
+    "profile_title",
+    "support_url",
+    "web_page_url",
+    "announce"
+}
+
+local SUBSCRIPTION_USERINFO_FIELDS = {
+    "upload",
+    "download",
+    "total",
+    "expire"
+}
+
+
+local function normalize_subscription_metadata(metadata)
+    local result = {}
+
+    if type(metadata) ~= "table" then
+        return result
+    end
+
+    for _, key in ipairs(SUBSCRIPTION_META_FIELDS) do
+        local value = metadata[key]
+
+        if type(value) == "string" and value ~= "" then
+            if key ~= "announce" or #value <= MAX_ANNOUNCE_LENGTH then
+                result[key] = value
+            end
+        end
+    end
+
+    local source = metadata.userinfo
+    local userinfo = {}
+
+    if type(source) == "string" then
+        for key, value in source:gmatch("([%w_-]+)%s*=%s*(%d+)") do
+            local number = tonumber(value)
+
+            if number and number >= 0 then
+                for _, allowed in ipairs(SUBSCRIPTION_USERINFO_FIELDS) do
+                    if key == allowed then
+                        userinfo[key] = number
+                        break
+                    end
+                end
+            end
+        end
+
+    elseif type(source) == "table" then
+        for _, key in ipairs(SUBSCRIPTION_USERINFO_FIELDS) do
+            local number = tonumber(source[key])
+
+            if number and number >= 0 then
+                userinfo[key] = number
+            end
+        end
+    end
+
+    if next(userinfo) then
+        result.userinfo = userinfo
+    end
+
+    return result
+end
+
+
+local function merge_subscription_metadata(previous, incoming)
+    local merged = normalize_subscription_metadata(previous)
+    incoming = normalize_subscription_metadata(incoming)
+
+    for _, key in ipairs(SUBSCRIPTION_META_FIELDS) do
+        if incoming[key] ~= nil then
+            merged[key] = incoming[key]
+        end
+    end
+
+    local userinfo = merged.userinfo or {}
+    local new_userinfo = incoming.userinfo or {}
+
+    for _, key in ipairs(SUBSCRIPTION_USERINFO_FIELDS) do
+        if new_userinfo[key] ~= nil then
+            userinfo[key] = new_userinfo[key]
+        end
+    end
+
+    if next(userinfo) then
+        merged.userinfo = userinfo
+    else
+        merged.userinfo = nil
+    end
+
+    return merged
+end
+
+
+local function subscription_metadata_equal(a, b)
+    a = normalize_subscription_metadata(a)
+    b = normalize_subscription_metadata(b)
+
+    for _, key in ipairs(SUBSCRIPTION_META_FIELDS) do
+        if a[key] ~= b[key] then
+            return false
+        end
+    end
+
+    local a_userinfo = a.userinfo or {}
+    local b_userinfo = b.userinfo or {}
+
+    for _, key in ipairs(SUBSCRIPTION_USERINFO_FIELDS) do
+        if a_userinfo[key] ~= b_userinfo[key] then
+            return false
+        end
+    end
+
+    return true
+end
+
+
+local function read_legacy_subscription_metadata()
+    local file = io.open(LEGACY_SUBSCRIPTION_META_PATH, "r")
+
     if not file then
-        return { subscriptions = {} }
+        return nil, "not_found"
     end
 
     local contents = file:read("*a") or ""
     file:close()
 
     local ok, data = pcall(cjson.decode, contents)
+
     if not ok or type(data) ~= "table" then
-        print("xray_extd: subscription metadata file is invalid; starting with an empty in-memory structure")
-        return { subscriptions = {} }
+        return nil, "legacy metadata JSON is invalid"
     end
 
-    if type(data.subscriptions) ~= "table" then
-        data.subscriptions = {}
+    if type(data.subscriptions) == "table" then
+        return data.subscriptions
     end
 
     return data
 end
 
-local function write_subscription_metadata_file(data)
-    local mkdir_pipe = io.popen("mkdir -p /etc/xray_ext 2>&1", "r")
-    if not mkdir_pipe then
-        return false, "cannot create metadata directory"
-    end
-    local mkdir_output = mkdir_pipe:read("*a") or ""
-    local mkdir_ok, mkdir_reason, mkdir_code = mkdir_pipe:close()
-    if mkdir_ok == nil or mkdir_ok == false then
-        return false, "mkdir failed: " .. tostring(mkdir_reason or "") .. " " .. tostring(mkdir_code or "")
+
+local function migrate_subscription_metadata_to_uci()
+    local legacy, read_error = read_legacy_subscription_metadata()
+
+    if not legacy then
+        if read_error == "not_found" then
+            return true, 0
+        end
+
+        return false, read_error
     end
 
-    local encoded_ok, encoded = pcall(cjson.encode, data)
+    local cursor = uci.cursor()
+    local migrated = 0
+    local subscription_count = 0
+    local stage_error = nil
+
+    cursor:foreach(
+        "xray_ext",
+        "subscription",
+        function(section)
+            subscription_count = subscription_count + 1
+
+            local ext_id = tostring(section.ext_id or "")
+
+            if ext_id == "" then
+                return true
+            end
+
+            -- Existing UCI metadata takes priority.
+            local current = normalize_subscription_metadata(
+                section.subscription_meta
+                    and (function()
+                        local ok, decoded = pcall(
+                            cjson.decode,
+                            section.subscription_meta
+                        )
+
+                        return ok and type(decoded) == "table"
+                            and decoded or nil
+                    end)()
+                    or nil
+            )
+
+            if next(current) then
+                return true
+            end
+
+            -- Restore only missing subscription metadata.
+            local old_metadata =
+                normalize_subscription_metadata(legacy[ext_id])
+
+            if not next(old_metadata) then
+                return true
+            end
+
+            local encode_ok, encoded = pcall(
+                cjson.encode,
+                old_metadata
+            )
+
+            if not encode_ok or type(encoded) ~= "string" then
+                stage_error =
+                    "cannot encode legacy metadata for ext_id " .. ext_id
+
+                return true
+            end
+
+            local set_ok, set_error = cursor:set(
+                "xray_ext",
+                section[".name"],
+                "subscription_meta",
+                encoded
+            )
+
+            if not set_ok then
+                stage_error =
+                    "cannot migrate metadata for ext_id " ..
+                    ext_id .. ": " .. tostring(set_error)
+
+                return true
+            end
+
+            migrated = migrated + 1
+
+            print(
+                "xray_extd: subscription metadata restored ext_id=" ..
+                ext_id
+            )
+
+            return true
+        end
+    )
+
+    if stage_error then
+        return false, stage_error
+    end
+
+    -- Do not discard the legacy file if no subscriptions are configured.
+    if subscription_count == 0 and next(legacy) ~= nil then
+        return false, "no subscription sections found in xray_ext"
+    end
+
+    -- Commit only when something was actually migrated.
+    if migrated > 0 then
+        local committed, commit_error =
+            cursor:commit("xray_ext")
+
+        if not committed then
+            return false,
+                "cannot commit migrated subscription metadata: " ..
+                tostring(commit_error)
+        end
+    end
+
+    -- All available metadata has now been migrated or was already present.
+    local removed, remove_error =
+        os.remove(LEGACY_SUBSCRIPTION_META_PATH)
+
+    if not removed then
+        return false,
+            "metadata migration completed but legacy JSON cannot be removed: " ..
+            tostring(remove_error)
+    end
+
+    print(
+        "xray_extd: subscription metadata migration complete; migrated=" ..
+        tostring(migrated) .. ", legacy JSON removed"
+    )
+
+    return true, migrated
+end
+
+
+local function stage_subscription_metadata(cursor, ext_id, new_metadata)
+    if not cursor then
+        return false, "missing UCI cursor"
+    end
+
+    if not ext_id or ext_id == "" then
+        return false, "missing subscription ID"
+    end
+
+    if type(new_metadata) ~= "table" then
+        return true, false
+    end
+
+    local section = nil
+    local count = 0
+
+    cursor:foreach(
+        "xray_ext",
+        "subscription",
+        function(item)
+            if tostring(item.ext_id or "") == tostring(ext_id) then
+                section = item[".name"]
+                count = count + 1
+            end
+
+            return true
+        end
+    )
+
+    if count ~= 1 or not section then
+        return false,
+            "expected exactly one subscription section for ext_id " ..
+            tostring(ext_id)
+    end
+
+    local raw_previous = cursor:get(
+        "xray_ext",
+        section,
+        "subscription_meta"
+    )
+
+    local previous = {}
+    local needs_rewrite = false
+
+    if type(raw_previous) == "string" and raw_previous ~= "" then
+        local decode_ok, decoded = pcall(cjson.decode, raw_previous)
+
+        if decode_ok and type(decoded) == "table" then
+            previous = normalize_subscription_metadata(decoded)
+
+            -- Remove the old duplicated timestamp from metadata.
+            needs_rewrite = decoded.updated_at ~= nil
+        else
+            needs_rewrite = true
+
+            print(
+                "xray_extd: invalid subscription_meta in UCI ext_id=" ..
+                tostring(ext_id)
+            )
+        end
+    end
+
+    local merged = merge_subscription_metadata(
+        previous,
+        new_metadata
+    )
+
+    if subscription_metadata_equal(previous, merged)
+        and not needs_rewrite then
+        return true, false
+    end
+
+    local encoded_ok, encoded = pcall(cjson.encode, merged)
+
     if not encoded_ok or type(encoded) ~= "string" then
-        return false, "cannot encode metadata JSON"
+        return false, "cannot encode subscription metadata"
     end
 
-    -- Keep the temporary file in the same filesystem for atomic rename.
-    local temp_path = SUBSCRIPTION_META_PATH .. ".tmp." .. tostring(os.time()) .. "." .. tostring(math.random(100000, 999999))
-    local file, open_error = io.open(temp_path, "w")
-    if not file then
-        return false, "cannot open temporary metadata file: " .. tostring(open_error)
+    local set_ok, set_error = cursor:set(
+        "xray_ext",
+        section,
+        "subscription_meta",
+        encoded
+    )
+
+    if not set_ok then
+        return false,
+            "cannot stage subscription_meta: " ..
+            tostring(set_error)
     end
 
-    local write_ok, write_error = file:write(encoded, "\n")
-    local close_ok, close_error = file:close()
-    if not write_ok or close_ok == nil then
-        os.remove(temp_path)
-        return false, "cannot write metadata file: " .. tostring(write_error or close_error or "unknown error")
-    end
-
-    local rename_ok, rename_error = os.rename(temp_path, SUBSCRIPTION_META_PATH)
-    if not rename_ok then
-        os.remove(temp_path)
-        return false, "cannot atomically replace metadata file: " .. tostring(rename_error)
-    end
-
-    return true
+    return true, true
 end
 
-local function decode_base64(value)
-    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    if type(value) ~= "string" or value:find("[^A-Za-z0-9+/=\r\n]" ) then
-        return nil
+
+-- One-time migration from the old JSON file.
+-- The file is intentionally not deleted so the previous version can be restored.
+do
+    local call_ok, migrated_ok, result = pcall(
+        migrate_subscription_metadata_to_uci
+    )
+
+    if not call_ok then
+        print(
+            "xray_extd: subscription metadata migration raised an error: " ..
+            tostring(migrated_ok)
+        )
+
+    elseif not migrated_ok then
+        print(
+            "xray_extd: subscription metadata migration failed: " ..
+            tostring(result)
+        )
+
+    elseif tonumber(result) and tonumber(result) > 0 then
+        print(
+            "xray_extd: migrated subscription metadata sections=" ..
+            tostring(result)
+        )
     end
-
-    value = value:gsub("%s", "")
-    if #value == 0 or (#value % 4) ~= 0 then
-        return nil
-    end
-
-    local out = {}
-    for i = 1, #value, 4 do
-        local a = alphabet:find(value:sub(i, i), 1, true)
-        local b = alphabet:find(value:sub(i + 1, i + 1), 1, true)
-        local cchar = value:sub(i + 2, i + 2)
-        local dchar = value:sub(i + 3, i + 3)
-        local c = cchar == "=" and nil or alphabet:find(cchar, 1, true)
-        local d = dchar == "=" and nil or alphabet:find(dchar, 1, true)
-
-        if not a or not b then return nil end
-        if cchar ~= "=" and not c then return nil end
-        if dchar ~= "=" and not d then return nil end
-        if cchar == "=" and dchar ~= "=" then return nil end
-        if (cchar == "=" or dchar == "=") and i + 3 < #value then return nil end
-
-        local n = (a - 1) * 262144 + (b - 1) * 4096
-        if c then n = n + (c - 1) * 64 end
-        if d then n = n + (d - 1) end
-        out[#out + 1] = string.char(math.floor(n / 65536) % 256)
-        if c then out[#out + 1] = string.char(math.floor(n / 256) % 256) end
-        if d then out[#out + 1] = string.char(n % 256) end
-    end
-
-    return table.concat(out)
-end
-
-local function decode_profile_value(value)
-    if type(value) ~= "string" then return nil end
-    value = value:gsub("^%s+", ""):gsub("%s+$", "")
-    if value:sub(1, 7) == "base64:" then
-        return decode_base64(value:sub(8))
-    end
-    return value
-end
-
-local function valid_http_url(value)
-    return type(value) == "string"
-        and (value:match("^https://[^%s]+$") or value:match("^http://[^%s]+$"))
-end
-
-local function parse_subscription_response_headers(raw_headers)
-    local headers = {}
-    local in_response = false
-
-    for line in (raw_headers or ""):gmatch("[^\r\n]+") do
-        line = line:gsub("^%s+", "")
-
-        if line:match("^HTTP/%d") then
-            -- A redirect can produce several response blocks.
-            -- Keep only the last.
-            headers = {}
-            in_response = true
-
-        elseif in_response then
-            local name, value = line:match("^([^:%s]+)%s*:%s*(.*)$")
-
-            if name then
-                name = name:lower()
-
-                if headers[name] then
-                    headers[name] = headers[name] .. ", " .. value
-                else
-                    headers[name] = value
-                end
-            end
-        end
-    end
-
-    local metadata = {}
-
-    local title = decode_profile_value(headers["profile-title"])
-    if title and title ~= "" then
-        metadata.profile_title = title
-    end
-
-    local support_url = decode_profile_value(headers["support-url"])
-    if valid_http_url(support_url) then
-        metadata.support_url = support_url
-    end
-
-    local web_url = decode_profile_value(headers["profile-web-page-url"])
-    if valid_http_url(web_url) then
-        metadata.web_page_url = web_url
-    end
-
-    local announce = decode_profile_value(headers["announce"])
-    if announce and announce ~= "" and #announce <= MAX_ANNOUNCE_LENGTH then
-        metadata.announce = announce
-    end
-
-    local userinfo = headers["subscription-userinfo"]
-
-    if userinfo then
-        local parsed = {}
-
-        for key, value in userinfo:gmatch("([%w_-]+)%s*=%s*(%d+)") do
-            if key == "upload" or key == "download"
-                or key == "total" or key == "expire" then
-                parsed[key] = tonumber(value)
-            end
-        end
-
-        if next(parsed) then
-            metadata.userinfo = parsed
-        end
-    end
-
-    -- HTTP transfer diagnostics.
-    local content_length = headers["content-length"]
-
-    if content_length then
-        local length = content_length:match("^%s*(%d+)")
-
-        if length then
-            metadata.content_length = tonumber(length)
-        end
-    end
-
-    local diagnostic_headers = {
-        { "transfer-encoding", "transfer_encoding" },
-        { "content-encoding", "content_encoding" },
-        { "content-type", "content_type" },
-        { "connection", "connection" }
-    }
-
-    for _, item in ipairs(diagnostic_headers) do
-        local value = headers[item[1]]
-
-        if value and value ~= "" then
-            metadata[item[2]] = value
-        end
-    end
-
-    return metadata
-end
-
-local function save_subscription_metadata(ext_id, new_metadata)
-    if not ext_id or ext_id == "" or type(new_metadata) ~= "table" then
-        return false, "missing subscription ID or metadata"
-    end
-
-    local data = read_subscription_metadata_file()
-    local previous = data.subscriptions[ext_id]
-    if type(previous) ~= "table" then previous = {} end
-
-    -- Missing or malformed headers do not erase previously known good values.
-    for _, key in ipairs({ "profile_title", "support_url", "web_page_url", "announce" }) do
-        if type(new_metadata[key]) == "string" and new_metadata[key] ~= "" then
-            previous[key] = new_metadata[key]
-        end
-    end
-
-    if type(new_metadata.userinfo) == "table" then
-        if type(previous.userinfo) ~= "table" then previous.userinfo = {} end
-        for _, key in ipairs({ "upload", "download", "total", "expire" }) do
-            if type(new_metadata.userinfo[key]) == "number" then
-                previous.userinfo[key] = new_metadata.userinfo[key]
-            end
-        end
-    end
-
-    previous.updated_at = os.time()
-    data.subscriptions[ext_id] = previous
-
-    return write_subscription_metadata_file(data)
 end
 
 local function run_command(command)
@@ -4140,44 +4301,50 @@ local function reconcile_torrent_outbounds(config)
 end
 
 
-local function find_subscription_section(ext_id)
-    local cursor = uci.cursor()
+local function find_subscription_section(cursor, ext_id)
     local found = nil
     local count = 0
 
-    cursor:foreach("xray_ext", "subscription", function(section)
-        if tostring(section.ext_id or "") == tostring(ext_id) then
-            found = section[".name"]
-            count = count + 1
+    cursor:foreach(
+        "xray_ext",
+        "subscription",
+        function(section)
+            if tostring(section.ext_id or "") == tostring(ext_id) then
+                found = section[".name"]
+                count = count + 1
+            end
+
+            return true
         end
-        return true
-    end)
+    )
 
     if count ~= 1 or not found then
-        return nil, "expected exactly one subscription section for ext_id " .. tostring(ext_id)
+        return nil,
+            "expected exactly one subscription section for ext_id " ..
+            tostring(ext_id)
     end
 
     return found
 end
 
 
-local function save_subscription_last_update(ext_id, timestamp)
-    local section, find_error = find_subscription_section(ext_id)
+local function stage_subscription_last_update(cursor, ext_id, timestamp)
+    local section, find_error =
+        find_subscription_section(cursor, ext_id)
+
     if not section then
         return false, find_error
     end
 
-    local cursor = uci.cursor()
     local ok, err = cursor:set(
-        "xray_ext", section, "last_update", tostring(timestamp)
+        "xray_ext",
+        section,
+        "last_update",
+        tostring(timestamp)
     )
+
     if not ok then
         return false, "cannot set last_update: " .. tostring(err)
-    end
-
-    local committed, commit_error = cursor:commit("xray_ext")
-    if not committed then
-        return false, "cannot commit xray_ext last_update: " .. tostring(commit_error)
     end
 
     return true
@@ -4231,7 +4398,14 @@ local function remove_deleted_cfg_refs(cursor, config_name, delete_cfgs)
     return changed
 end
 
-local function apply_subscription_plan(config, ext_id, sub, plan, now)
+local function apply_subscription_plan(
+    config,
+    ext_id,
+    sub,
+    plan,
+    now,
+    metadata
+)
     local cursor = uci.cursor()
     local delete_cfgs = {}
     local delete_rows = {}
@@ -4516,12 +4690,48 @@ local function apply_subscription_plan(config, ext_id, sub, plan, now)
         process_pending_runtime_rebuilds(os.time()) +
         process_pending_runtime_removals(os.time())
 
-    local saved, save_error = save_subscription_last_update(ext_id, now)
-    if not saved then
-        return false, save_error, runtime_sync_pending > 0
-    end
+	-- Prepare subscription metadata and last_update together.
+	-- Use a fresh cursor because an earlier xray_ext cleanup commit
+	-- may already have happened during this transaction.
+	local metadata_cursor = uci.cursor()
 
-    return true, nil, runtime_sync_pending > 0
+	local meta_ok, meta_changed_or_error =
+	    stage_subscription_metadata(
+	        metadata_cursor,
+	        ext_id,
+	        metadata
+	    )
+
+	if not meta_ok then
+	    print(
+	        "xray_extd: subscription metadata staging failed ext_id=" ..
+	        tostring(ext_id) ..
+	        " error=" .. tostring(meta_changed_or_error)
+	    )
+	end
+
+	local saved, save_error = stage_subscription_last_update(
+	    metadata_cursor,
+	    ext_id,
+	    now
+	)
+
+	if not saved then
+	    return false, save_error, runtime_sync_pending > 0
+	end
+
+	-- Metadata and last_update are now persisted together.
+	local committed, commit_error =
+	    metadata_cursor:commit("xray_ext")
+
+	if not committed then
+	    return false,
+	        "cannot commit xray_ext subscription metadata/last_update: " ..
+	        tostring(commit_error),
+	        runtime_sync_pending > 0
+	end
+
+	return true, nil, runtime_sync_pending > 0
 end
 
 local function process_one_pending_runtime_removal(tag, state, now)
@@ -4687,25 +4897,6 @@ local function process_subscription_fetch_result(
     now
 )
     if fetched then
-        local meta_ok, meta_saved, meta_error = pcall(
-            save_subscription_metadata,
-            ext_id,
-            result.metadata
-        )
-
-        if not meta_ok then
-            print(
-                "xray_extd: subscription metadata save failed ext_id=" ..
-                ext_id ..
-                " error=" .. tostring(meta_saved)
-            )
-        elseif not meta_saved then
-            print(
-                "xray_extd: subscription metadata save failed ext_id=" ..
-                ext_id ..
-                " error=" .. tostring(meta_error)
-            )
-        end
 
         print(
             "xray_extd: UPDATE FETCH/PARSE OK ext_id=" .. ext_id ..
@@ -4809,7 +5000,8 @@ local function process_subscription_fetch_result(
                     ext_id,
                     sub,
                     plan,
-                    now
+                    now,
+                    result.metadata
                 )
 
             if applied then
@@ -5037,7 +5229,203 @@ local function classify_wget_failure(stderr)
     return "unclassified_stderr_bytes=" .. tostring(#stderr)
 end
 
+
 -- Прочитать и разобрать уже скачанные файлы.
+
+local function decode_base64(value)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+    if type(value) ~= "string"
+        or value:find("[^A-Za-z0-9+/=\r\n]") then
+        return nil
+    end
+
+    value = value:gsub("%s", "")
+
+    if #value == 0 or (#value % 4) ~= 0 then
+        return nil
+    end
+
+    local out = {}
+
+    for i = 1, #value, 4 do
+        local a = alphabet:find(value:sub(i, i), 1, true)
+        local b = alphabet:find(value:sub(i + 1, i + 1), 1, true)
+
+        local cchar = value:sub(i + 2, i + 2)
+        local dchar = value:sub(i + 3, i + 3)
+
+        local c = cchar == "=" and nil
+            or alphabet:find(cchar, 1, true)
+
+        local d = dchar == "=" and nil
+            or alphabet:find(dchar, 1, true)
+
+        if not a or not b then return nil end
+        if cchar ~= "=" and not c then return nil end
+        if dchar ~= "=" and not d then return nil end
+        if cchar == "=" and dchar ~= "=" then return nil end
+
+        if (cchar == "=" or dchar == "=")
+            and i + 3 < #value then
+            return nil
+        end
+
+        local n = (a - 1) * 262144 + (b - 1) * 4096
+
+        if c then n = n + (c - 1) * 64 end
+        if d then n = n + (d - 1) end
+
+        out[#out + 1] =
+            string.char(math.floor(n / 65536) % 256)
+
+        if c then
+            out[#out + 1] =
+                string.char(math.floor(n / 256) % 256)
+        end
+
+        if d then
+            out[#out + 1] =
+                string.char(n % 256)
+        end
+    end
+
+    return table.concat(out)
+end
+
+
+local function decode_profile_value(value)
+    if type(value) ~= "string" then
+        return nil
+    end
+
+    value = value:gsub("^%s+", ""):gsub("%s+$", "")
+
+    if value:sub(1, 7) == "base64:" then
+        return decode_base64(value:sub(8))
+    end
+
+    return value
+end
+
+
+local function valid_http_url(value)
+    return type(value) == "string"
+        and (
+            value:match("^https://[^%s]+$")
+            or value:match("^http://[^%s]+$")
+        )
+end
+
+
+local function parse_subscription_response_headers(raw_headers)
+    local headers = {}
+    local in_response = false
+
+    for line in (raw_headers or ""):gmatch("[^\r\n]+") do
+        line = line:gsub("^%s+", "")
+
+        if line:match("^HTTP/%d") then
+            -- A redirect can produce several response blocks.
+            -- Keep only the last.
+            headers = {}
+            in_response = true
+
+        elseif in_response then
+            local name, value =
+                line:match("^([^:%s]+)%s*:%s*(.*)$")
+
+            if name then
+                name = name:lower()
+
+                if headers[name] then
+                    headers[name] =
+                        headers[name] .. ", " .. value
+                else
+                    headers[name] = value
+                end
+            end
+        end
+    end
+
+    local metadata = {}
+
+    local title = decode_profile_value(headers["profile-title"])
+
+    if title and title ~= "" then
+        metadata.profile_title = title
+    end
+
+    local support_url =
+        decode_profile_value(headers["support-url"])
+
+    if valid_http_url(support_url) then
+        metadata.support_url = support_url
+    end
+
+    local web_url =
+        decode_profile_value(headers["profile-web-page-url"])
+
+    if valid_http_url(web_url) then
+        metadata.web_page_url = web_url
+    end
+
+    local announce = decode_profile_value(headers["announce"])
+
+    if announce and announce ~= ""
+        and #announce <= MAX_ANNOUNCE_LENGTH then
+        metadata.announce = announce
+    end
+
+    local userinfo = headers["subscription-userinfo"]
+
+    if userinfo then
+        local parsed = {}
+
+        for key, value in userinfo:gmatch("([%w_-]+)%s*=%s*(%d+)") do
+            if key == "upload"
+                or key == "download"
+                or key == "total"
+                or key == "expire" then
+                parsed[key] = tonumber(value)
+            end
+        end
+
+        if next(parsed) then
+            metadata.userinfo = parsed
+        end
+    end
+
+    -- HTTP transfer diagnostics.
+    local content_length = headers["content-length"]
+
+    if content_length then
+        local length = content_length:match("^%s*(%d+)")
+
+        if length then
+            metadata.content_length = tonumber(length)
+        end
+    end
+
+    local diagnostic_headers = {
+        { "transfer-encoding", "transfer_encoding" },
+        { "content-encoding", "content_encoding" },
+        { "content-type", "content_type" },
+        { "connection", "connection" }
+    }
+
+    for _, item in ipairs(diagnostic_headers) do
+        local value = headers[item[1]]
+
+        if value and value ~= "" then
+            metadata[item[2]] = value
+        end
+    end
+
+    return metadata
+end
+
+
 local function parse_subscription_download(job, exit_code)
     local body = read_subscription_temp_file(job.body_path)
     local raw_headers = read_subscription_temp_file(job.headers_path)

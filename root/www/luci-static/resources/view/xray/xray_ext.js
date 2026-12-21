@@ -33,6 +33,7 @@ var torrent_outgoing_port_end = 41999;
 var subscriptionNames = {};
 var subscriptionRoles = {};
 var subscriptionMetadata = {};
+var subscriptionLastUpdates = {};
 
 var runtimeOutboundsPromise = null;
 var runtimeOutboundsLogSnapshot = null;
@@ -710,37 +711,6 @@ function startManualRefreshPolling() {
  * =========================================================
  */
 
-function getSubscriptionMetadata() {
-    return exec('/bin/cat', [ '/etc/xray_ext/subscription_meta.json' ])
-        .then(function(res) {
-            // Проверяем результат выполнения команды.
-            if (!res || res.code !== 0 || !res.stdout) {
-                console.warn('Cannot read subscription metadata: invalid response', res);
-                return {};
-            }
-
-            // Разбираем JSON и извлекаем метаданные подписок.
-            try {
-                var data = JSON.parse(res.stdout);
-
-                if (!data || typeof data !== 'object') {
-                    console.warn('Invalid subscription metadata format:', data);
-                    return {};
-                }
-
-                return data.subscriptions || data;
-            }
-            catch (e) {
-                console.warn('Cannot parse subscription metadata:', e);
-                return {};
-            }
-        })
-        .catch(function(err) {
-            console.warn('Cannot read subscription metadata:', err);
-            return {};
-        });
-}
-
 function formatTraffic(value) {
     var bytes = Number(value);
     if (!isFinite(bytes) || bytes < 0)
@@ -820,8 +790,14 @@ function renderSubscriptionMetaRow(extId, colSpan) {
 	if (expiry)
 	    addDetail(_('Expires'), expiry);
 
-	if (meta.updated_at)
-	    addDetail(_('Updated'), new Date(Number(meta.updated_at) * 1000).toLocaleString('ru-RU'));
+	var lastUpdate = Number(subscriptionLastUpdates[extId] || 0);
+
+	if (isFinite(lastUpdate) && lastUpdate > 0) {
+	    addDetail(
+	        _('Updated'),
+	        new Date(lastUpdate * 1000).toLocaleString('ru-RU')
+	    );
+	}
 
 	if (meta.support_url) {
 	    details.appendChild(E('a', {
@@ -3220,8 +3196,7 @@ return view.extend({
         return Promise.all([
             uci.load('xray_core'),
             uci.load('xray_ext'),
-            service('odhcpd'),
-            getSubscriptionMetadata()
+            service('odhcpd')
         ]).then(function(data) {
             return getRuntimeOutboundsSnapshot().then(function(runtimeCfg) {
                 return [ data[0], data[1], data[2], runtimeCfg, data[3] ];
@@ -3241,13 +3216,51 @@ return view.extend({
         var m, s, o;
 
         var odhcpd = data[2];
-        subscriptionMetadata = data[4] || {};
 
-        uci.sections('xray_ext', 'subscription').forEach(function(sub) {
-            if (sub.ext_id && sub.name)
-                subscriptionNames[sub.ext_id] = sub.name;
-            	subscriptionRoles[sub.ext_id] = sub.role;
-        });
+		subscriptionNames = {};
+		subscriptionRoles = {};
+		subscriptionMetadata = {};
+		subscriptionLastUpdates = {};
+
+		uci.sections('xray_ext', 'subscription').forEach(function(sub) {
+		    if (!sub || !sub.ext_id)
+		        return;
+
+		    var extId = String(sub.ext_id);
+
+		    if (sub.name)
+		        subscriptionNames[extId] = sub.name;
+
+		    subscriptionRoles[extId] = sub.role;
+		    subscriptionLastUpdates[extId] = Number(sub.last_update) || 0;
+
+		    var metadata = {};
+
+		    if (sub.subscription_meta) {
+		        try {
+		            var parsed = JSON.parse(sub.subscription_meta);
+
+		            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+		                metadata = parsed;
+		            }
+		            else {
+		                console.warn(
+		                    '[Subscription metadata] Invalid UCI object:',
+		                    extId
+		                );
+		            }
+		        }
+		        catch (e) {
+		            console.warn(
+		                '[Subscription metadata] Cannot parse UCI value:',
+		                extId,
+		                e
+		            );
+		        }
+		    }
+
+		    subscriptionMetadata[extId] = metadata;
+		});
 
         var runtimeCfg = data[3] || {
             tcp_v4: [],

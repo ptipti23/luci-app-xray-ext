@@ -138,11 +138,17 @@ The option controls how downloads are executed; changing it does not require an 
 
 ### Subscription metadata
 
-Subscription metadata is stored separately from the server configuration:
+Subscription metadata is stored in each subscription section
+of `/etc/config/xray_ext` as a single JSON-valued `subscription_meta`
+option.
 
-```text
-/etc/xray_ext/subscription_meta.json
-```
+The subscription update timestamp is stored separately in `last_update`.
+
+On startup, the daemon performs a one-time migration from the legacy
+`/etc/xray_ext/subscription_meta.json` file. Existing UCI metadata
+is preserved, and missing subscription metadata is restored from the
+legacy file. The legacy file is deleted only after successful migration
+and UCI commit.
 
 It may contain subscription title, web page URL, user information, update timestamp, support URL and announcement text.
 
@@ -338,7 +344,6 @@ The patcher is designed to be safe to run repeatedly.
 | `/usr/libexec/xray_extd/upstream_patches.sh` | Upstream compatibility patch manager |
 | `/www/luci-static/resources/view/xray/xray_ext.js` | LuCI interface |
 | `/etc/config/xray_ext` | Persistent Xray Extender configuration |
-| `/etc/xray_ext/subscription_meta.json` | Subscription metadata |
 | `/etc/xray_ext/patch-backups/` | Upstream patch backups |
 | `/tmp/xray_ext/subscription_retry_state.json` | Temporary per-subscription retry state |
 | `/tmp/xray_extd_runtime_lists.json` | Temporary runtime outbound snapshot |
@@ -356,7 +361,7 @@ logread -e xray_extd
 Check Lua syntax after editing the daemon:
 
 ```sh
-luac -p /usr/libexec/xray_extd/xray_extd.lua
+lua -e 'assert(loadfile("/usr/libexec/xray_extd/xray_extd.lua"))' && echo 'Syntax OK'
 ```
 
 Restart the daemon:
