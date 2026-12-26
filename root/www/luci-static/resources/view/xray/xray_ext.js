@@ -250,7 +250,7 @@ function addCustomStyles() {
 
         .cbi-section-table td[data-name="url"] {
             width: 500px;
-            max-width: 25vw;
+            max-width: 20vw;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
@@ -3731,6 +3731,16 @@ return view.extend({
         o.default = '0';
         o.rmempty = false;
 
+        o = s.taboption(
+            'subscriptions',
+            form.Flag,
+            'subscription_send_hwid',
+            _('Send HWID'),
+            _('When enabled, subscription requests include the router HWID and additional device-identification headers.')
+        );
+        o.default = '1';
+        o.rmempty = false;
+
         o = s.taboption('subscriptions', form.DummyValue, '_manual_refresh', _('Subscription Update'));
         o.render = function() {
             var panel = E('div', { 'id': 'xray-extd-manual-refresh-panel', 'class': 'xray-ext-manual-refresh' }, [
@@ -3780,16 +3790,19 @@ return view.extend({
 
 		ss.option(form.Value, 'name', _('Name'));
 
-		o = ss.option(form.ListValue, 'role', _('Role'));
-		o.value('primary', _('Primary'));
-		o.value('backup', _('Backup'));
-		o.default = 'primary';
-		o.rmempty = false;
+        o = ss.option(form.ListValue, 'role', _('Role'));
+        o.value('primary', _('Primary', 'Xray Extender subscription role'));
+        o.value('backup', _('Backup', 'Xray Extender subscription role'));
+        o.default = 'primary';
+        o.rmempty = false;
 
-		o.textvalue = function(section_id) {
-		    var role = uci.get('xray_ext', section_id, 'role');
-		    return role === 'backup' ? _('Backup') : _('Primary');
-		};
+        o.textvalue = function(section_id) {
+            var role = uci.get('xray_ext', section_id, 'role');
+
+            return role === 'backup'
+                ? _('Backup', 'Xray Extender subscription role')
+                : _('Primary', 'Xray Extender subscription role');
+        };
 
 		o = ss.option(form.Value, 'url', _('URL'));
 		o.rmempty = false;
@@ -3811,6 +3824,18 @@ return view.extend({
 		o.value('1440', _('1 day'));
 		o.value('auto', _('Auto'));
         o.default = '360';
+
+        o = ss.option(form.DummyValue, 'last_update', _('Updated'));
+
+        o.textvalue = function(section_id) {
+            var timestamp = Number(
+                uci.get('xray_ext', section_id, 'last_update')
+            ) || 0;
+
+            return timestamp > 0
+                ? new Date(timestamp * 1000).toLocaleString()
+                : '—';
+        };
 
 
 		/* =========================================================

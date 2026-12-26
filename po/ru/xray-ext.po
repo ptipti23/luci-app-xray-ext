@@ -166,9 +166,11 @@ msgstr "Название"
 msgid "Role"
 msgstr "Роль"
 
+msgctxt "Xray Extender subscription role"
 msgid "Primary"
 msgstr "Основной"
 
+msgctxt "Xray Extender subscription role"
 msgid "Backup"
 msgstr "Резервный"
 
@@ -387,3 +389,9 @@ msgstr "Настройка BitTorrent-клиента"
 
 msgid "Torrent"
 msgstr "Торрент"
+
+msgid "Send HWID"
+msgstr "Передавать HWID"
+
+msgid "When enabled, subscription requests include the router HWID and additional device-identification headers."
+msgstr "При включении запросы подписки содержат HWID маршрутизатора и дополнительные заголовки с информацией об устройстве."

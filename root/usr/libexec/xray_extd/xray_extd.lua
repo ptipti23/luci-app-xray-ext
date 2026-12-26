@@ -5,7 +5,7 @@ local uci = require("uci")
 local ubus = require("ubus")
 local ubus_conn = ubus.connect()
 
-local VERSION = "0.6.0-r3"
+local VERSION = "0.6.0-r4"
 local INTERVAL = 10000
 
 -- Persistent probe outbounds for backup TCP IPv4 subscription health checks.
@@ -2053,6 +2053,9 @@ local function read_xray_config(cursor)
         -- Optional subscription downloads outside Xray transparent proxying.
         subscription_direct = false,
 
+        -- Send the persistent router HWID in subscription requests.
+        subscription_send_hwid = true,
+
         -- Confirmation thresholds are configurable in xray_ext.general.
         failover_dead_confirm = 3,
         failover_live_confirm = 9,
@@ -2174,6 +2177,9 @@ local function read_xray_config(cursor)
             end
 
             config.subscription_direct = section.subscription_direct == "1"
+
+            config.subscription_send_hwid =
+                section.subscription_send_hwid ~= "0"
 
             config.failover_dead_confirm = positive_integer(
                 section.failover_dead_confirm, config.failover_dead_confirm
@@ -6021,22 +6027,27 @@ local function start_subscription_download(
             tostring(identity_error)
     end
 
+    local identity_headers = ""
+
+    if config.subscription_send_hwid ~= false then
+        identity_headers =
+            " --header=" ..
+            shell_quote("X-Hwid: " .. identity.hwid) ..
+
+            " --header=" ..
+            shell_quote("X-Device-Os: " .. identity.device_os) ..
+
+            " --header=" ..
+            shell_quote("X-Ver-Os: " .. identity.os_version) ..
+
+            " --header=" ..
+            shell_quote("X-Device-Model: " .. identity.model)
+    end
+
     local wget_arguments =
         " -S -T 30 -t 1 -U " ..
         shell_quote(identity.user_agent) ..
-
-        " --header=" ..
-        shell_quote("X-Hwid: " .. identity.hwid) ..
-
-        " --header=" ..
-        shell_quote("X-Device-Os: " .. identity.device_os) ..
-
-        " --header=" ..
-        shell_quote("X-Ver-Os: " .. identity.os_version) ..
-
-        " --header=" ..
-        shell_quote("X-Device-Model: " .. identity.model) ..
-
+        identity_headers ..
         " -O - " ..
         shell_quote(sub.url)
 
