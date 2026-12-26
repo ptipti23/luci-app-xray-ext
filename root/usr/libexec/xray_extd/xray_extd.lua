@@ -5,7 +5,7 @@ local uci = require("uci")
 local ubus = require("ubus")
 local ubus_conn = ubus.connect()
 
-local VERSION = "0.6.0-r2"
+local VERSION = "0.6.0-r3"
 local INTERVAL = 10000
 
 -- Persistent probe outbounds for backup TCP IPv4 subscription health checks.
@@ -575,49 +575,6 @@ do
     end
 end
 
-local function run_command(command)
-
-    local pipe =
-        io.popen(
-            command ..
-            " 2>&1; " ..
-            "rc=$?; " ..
-            "printf '\\n__XRAY_EXTD_RC__=%s\\n' \"$rc\""
-        )
-
-    if not pipe then
-
-        return false,
-            "",
-            -1
-    end
-
-    local output =
-        pipe:read("*a") or ""
-
-    pipe:close()
-
-    local rc =
-        output:match(
-            "__XRAY_EXTD_RC__=(%d+)%s*$"
-        )
-
-    rc =
-        tonumber(rc) or -1
-
-    output =
-        output:gsub(
-            "\n__XRAY_EXTD_RC__=%d+%s*$",
-            ""
-        )
-
-    return (
-        rc == 0
-    ),
-    output,
-    rc
-end
-
 
 -- Small runtime-list snapshot consumed by LuCI. The browser must not poll
 -- `xray api lso` directly: that call serializes every outbound's full config.
@@ -1044,20 +1001,6 @@ local function analyze_observatory_list(
     end
 
     return result
-end
-
-
-local function log_observatory_list(name, result)
-    print(
-        string.format(
-            "xray_extd: %s total=%d live=%d dead=%d unknown=%d",
-            name,
-            result.total,
-            result.live,
-            result.dead,
-            result.unknown
-        )
-    )
 end
 
 
@@ -1593,13 +1536,13 @@ local function build_outbound(server, list_name)
     return outbound
 end
 
-local function find_server_by_cfg(cfg)
+local function find_server_by_cfg(cfg, cursor)
 
     if not cfg or cfg == "" then
         return nil
     end
 
-    local cursor = uci.cursor()
+    cursor = cursor or uci.cursor()
     local result = nil
 
     cursor:foreach(
@@ -2083,8 +2026,8 @@ local function xray_remove_outbound(tag)
     return false
 end
 
-local function read_xray_config()
-    local cursor = uci.cursor()
+local function read_xray_config(cursor)
+    cursor = cursor or uci.cursor()
 
     local config = {
         metrics_port = "18888",
@@ -2551,8 +2494,6 @@ local manual_refresh_status = {
 }
 
 local AUTO_UPDATE_DELAY = 5 * 60
-local UPDATE_RETRY_DELAY = 5 * 60
-
 
 -- Persistent per-subscription download retry state.
 local SUBSCRIPTION_RETRY_STATE_PATH =
@@ -2560,6 +2501,9 @@ local SUBSCRIPTION_RETRY_STATE_PATH =
 
 local SUBSCRIPTION_RETRY_REASON =
     "subscription_failure_retry"
+
+local SUBSCRIPTION_HEALTH_RETRY_REASON =
+    "subscription_health_retry"
 
 local SUBSCRIPTION_RETRY_BURST_WINDOW = 60 * 60
 local SUBSCRIPTION_RETRY_BURST_DELAY = 5 * 60
@@ -2748,6 +2692,177 @@ local function subscription_has_primary_selection(config, ext_id)
 end
 
 
+local function get_subscription_health_groups(config, ext_id)
+    local target_ext_id = tostring(ext_id)
+    local groups = {}
+
+    local subscription =
+        config.subscriptions and
+        config.subscriptions[target_ext_id]
+
+    if not subscription then
+        return groups
+    end
+
+    local function list_contains_subscription(list)
+        for _, value in ipairs(list or {}) do
+            local cfg = tostring(value)
+
+            local meta =
+                config.server_meta and
+                config.server_meta[cfg]
+
+            if meta
+                and tostring(meta.ext_id or "") == target_ext_id then
+                return true
+            end
+        end
+
+        return false
+    end
+
+    if subscription.role == "backup" then
+        -- Backup subscriptions use dedicated TCP IPv4 probes.
+        if list_contains_subscription(config.backup_tcp_v4) then
+            groups.backup_tcp_v4 = true
+        end
+
+        return groups
+    end
+
+    -- Only the four primary TCP/UDP groups participate in HEALTH.
+	local primary_groups = {
+	    "tcp_v4",
+	    "tcp_v6",
+	    "udp_v4",
+	    "udp_v6"
+	}
+
+    for _, group_name in ipairs(primary_groups) do
+        if list_contains_subscription(config[group_name]) then
+            groups[group_name] = true
+        end
+    end
+
+    return groups
+end
+
+
+local function get_subscription_health_result(
+    config,
+    ext_id,
+    group_name,
+    source_result
+)
+    local result = {
+        total = 0,
+        live = 0,
+        dead = 0,
+        unknown = 0,
+        states = {}
+    }
+
+    if type(config) ~= "table" then
+        return result
+    end
+
+    local list = group_name == "backup_tcp_v4"
+        and config.backup_tcp_v4
+        or config[group_name]
+
+    local target_ext_id = tostring(ext_id)
+
+    for _, value in ipairs(list or {}) do
+        local cfg = tostring(value)
+        local meta = config.server_meta
+            and config.server_meta[cfg]
+
+        if meta and tostring(meta.ext_id or "") == target_ext_id then
+            local state = source_result
+                and source_result.states
+                and source_result.states[cfg]
+                or "unknown"
+
+            result.total = result.total + 1
+            result.states[cfg] = state
+
+            if state == "live" then
+                result.live = result.live + 1
+            elseif state == "dead" then
+                result.dead = result.dead + 1
+            else
+                result.unknown = result.unknown + 1
+            end
+        end
+    end
+
+    return result
+end
+
+
+local function subscription_has_active_outbounds(config, ext_id)
+    return next(
+        get_subscription_health_groups(config, ext_id)
+    ) ~= nil
+end
+
+
+function update_pending_subscription_apply_health(
+    pending,
+    health_results
+)
+    if type(pending) ~= "table"
+        or type(health_results) ~= "table" then
+        return false
+    end
+
+    local groups = pending.health_groups or {}
+
+    if next(groups) == nil then
+        return false
+    end
+
+    pending.live_checks = pending.live_checks or {}
+
+    local live_confirm = math.max(
+        1,
+        tonumber(pending.live_confirm)
+            or SUBSCRIPTION_LIVE_CONFIRM
+    )
+
+    local all_confirmed = true
+
+    for group_name, _ in pairs(groups) do
+        local result = get_subscription_health_result(
+            pending.config,
+            pending.ext_id,
+            group_name,
+            health_results[group_name]
+        )
+
+        local state = get_group_state(result)
+
+        if state == "available" then
+            pending.live_checks[group_name] = math.min(
+                live_confirm,
+                (pending.live_checks[group_name] or 0) + 1
+            )
+        else
+            -- DEAD and UNKNOWN reset the consecutive AVAILABLE streak.
+            pending.live_checks[group_name] = 0
+        end
+
+        if pending.live_checks[group_name] < live_confirm then
+            all_confirmed = false
+        end
+    end
+
+    pending.health_ready = all_confirmed
+
+    return all_confirmed
+end
+
+
 local function recalculate_scheduled_update_due_at(request)
     if type(request) ~= "table" then
         return nil
@@ -2805,10 +2920,15 @@ local function queue_update_request(
         reason == SUBSCRIPTION_RETRY_REASON and
         subscription_can_retry_update(sub, role, ext_id)
 
+    local is_subscription_health_retry =
+        reason == SUBSCRIPTION_HEALTH_RETRY_REASON and
+        sub and sub.enabled and sub.role == role
+
     local allowed = selection_ok and (
         (reason == MANUAL_REFRESH_REASON and
             subscription_can_manual_update(sub, role)) or
         is_subscription_retry or
+        is_subscription_health_retry or
         subscription_can_auto_update(sub, role)
     )
 
@@ -4009,146 +4129,6 @@ local function plan_subscription_update(config, ext_id, sub, result)
     return plan
 end
 
-local function fetch_and_parse_subscription(sub, config)
-    if not subscription_parser and not subscription_json_parser then
-        return false, "subscription parsers are unavailable"
-    end
-
-    if not sub or not sub.url or sub.url == "" then
-        return false, "subscription URL is empty"
-    end
-
-    -- Keep wget's HTTP headers separate from the response body. Never log the URL:
-    -- subscription URLs may contain access tokens.
-    local headers_path = os.tmpname()
-    if not headers_path or headers_path == "" then
-        return false, "cannot allocate temporary headers file"
-    end
-    os.remove(headers_path)
-
-    local wget_command =
-        "/usr/bin/wget -S -T 20 -t 1 -O - " ..
-        shell_quote(sub.url)
-
-    if config and config.subscription_direct then
-        -- UID 666 (xrayext) is permanently excluded from Xray TProxy by
-        -- xray_core.general.uids_direct. Only this wget invocation runs as it.
-        wget_command = "/sbin/start-stop-daemon -S -c xrayext:xrayext " ..
-            "-x /usr/bin/wget -- --no-hsts -S -T 20 -t 1 -O - " ..
-            shell_quote(sub.url)
-    end
-
-    local command = wget_command .. " 2>" .. shell_quote(headers_path)
-
-    local pipe, popen_error = io.popen(command, "r")
-    if not pipe then
-        os.remove(headers_path)
-        return false, "cannot start wget: " .. tostring(popen_error)
-    end
-
-    local body = pipe:read("*a") or ""
-    local close_ok, close_reason, close_code = pipe:close()
-
-    local header_file = io.open(headers_path, "r")
-    local raw_headers = ""
-    if header_file then
-        raw_headers = header_file:read("*a") or ""
-        header_file:close()
-    end
-    os.remove(headers_path)
-
-
-if body == "" then
-    print(
-        "xray_extd: wget returned empty body; " ..
-        "exit=" .. tostring(close_ok) ..
-        " reason=" .. tostring(close_reason or "") ..
-        " code=" .. tostring(close_code or "")
-    )
-
-    -- Log only safe diagnostic headers. Never expose cookies,
-    -- authorization data or redirect URLs containing tokens.
-    local safe_headers = {
-        ["content-length"] = true,
-        ["content-type"] = true,
-        ["transfer-encoding"] = true,
-        ["content-encoding"] = true,
-        ["connection"] = true,
-        ["date"] = true,
-        ["server"] = true,
-        ["retry-after"] = true
-    }
-
-    local logged = 0
-
-    for line in raw_headers:gmatch("[^\r\n]+") do
-        line = line:gsub("^%s+", ""):gsub("%s+$", "")
-
-        local header_name = line:match("^([%w%-]+):")
-        local lower_line = line:lower()
-
-        if line:match("^HTTP/[%d%.]+%s+%d+") then
-            print("xray_extd: wget HTTP status: " .. line)
-            logged = logged + 1
-        elseif header_name and safe_headers[header_name:lower()] then
-            print("xray_extd: wget HTTP header: " .. line)
-            logged = logged + 1
-        end
-    end
-
-    if logged == 0 then
-        print("xray_extd: wget returned no useful HTTP headers")
-    end
-
-    if close_ok == nil or close_ok == false then
-        return false, "wget failed: " .. tostring(close_reason or "") ..
-            " " .. tostring(close_code or "")
-    end
-
-    return false, "wget returned an empty response"
-end
-
-if close_ok == nil or close_ok == false then
-    return false, "wget failed: " .. tostring(close_reason or "") ..
-        " " .. tostring(close_code or "")
-end
-
-
-    local body_probe = body:gsub("^\239\187\191", ""):match("^%s*(.)")
-    local selected_parser
-    if body_probe == "[" or body_probe == "{" then
-        selected_parser = subscription_json_parser
-        if not selected_parser then
-            return false, "JSON subscription parser is unavailable"
-        end
-    else
-        selected_parser = subscription_parser
-        if not selected_parser then
-            return false, "subscription parser is unavailable"
-        end
-    end
-
-    local servers, info_or_error = selected_parser.parse(body)
-    if not servers then
-        return false, "parser rejected feed: " .. tostring(info_or_error)
-    end
-
-    local info = info_or_error or {}
-    if #servers == 0 then
-        return false, "parser returned zero supported servers"
-    end
-
-    return true, {
-        bytes = #body,
-        server_count = #servers,
-        parsed_servers = servers,
-        format = tostring(info.format or "unknown"),
-        unsupported = tonumber(info.unsupported) or 0,
-        ignored = tonumber(info.ignored) or 0,
-        safe_to_remove = info.safe_to_remove == true,
-        metadata = parse_subscription_response_headers(raw_headers)
-    }
-end
 
 -- ============================================================
 -- Apply planned subscription changes, including safe missing-server handling.
@@ -4165,6 +4145,11 @@ local pending_runtime_rebuilds = {}
 local process_pending_runtime_rebuilds
 local pending_runtime_removals = {}
 local process_pending_runtime_removals
+
+-- Pending APPLY transactions are tracked independently by subscription ext_id.
+-- Different subscriptions may wait for HEALTH concurrently; the same ext_id
+-- must not start another fetch/APPLY until its pending transaction is finalized.
+local pending_subscription_apply = {}
 
 local function set_target_fields(cursor, section, target)
     for field, value in pairs(target) do
@@ -4398,6 +4383,324 @@ local function remove_deleted_cfg_refs(cursor, config_name, delete_cfgs)
     return changed
 end
 
+
+-- Stage one subscription plan into the supplied UCI cursor.
+-- Candidate APPLY keeps temporary section names.
+-- Final COMMIT allocates fresh UCI section names.
+local function stage_subscription_plan_rows(
+    cursor,
+    config,
+    ext_id,
+    plan,
+    preserve_candidate_sections
+)
+    local delete_cfgs = {}
+    local delete_rows = {}
+
+    local core_changed =
+        (plan.add + plan.update + plan.mark_missing + plan.delete) > 0
+
+    local ext_changed = false
+
+    for _, row in ipairs(plan.rows) do
+        if row.action == "delete" and row.section then
+            delete_cfgs[tostring(row.section)] = true
+            delete_rows[#delete_rows + 1] = row
+        end
+    end
+
+    for _, row in ipairs(plan.rows) do
+        if row.action == "add" then
+            local section = cursor:add("xray_core", "servers")
+
+            if not section or section == "" then
+                error("UCI could not allocate a servers section")
+            end
+
+            if preserve_candidate_sections then
+                row.section = section
+            else
+                row.committed_section = section
+            end
+
+            local defaults = {
+                alias = row.alias,
+                ext_id = tostring(ext_id),
+                auto = "1",
+                domain_strategy = config.domain_strategy or "UseIP",
+                domain_resolve_dns_method =
+                    config.domain_resolve_dns_method or "udp",
+                dialer_proxy = "disabled"
+            }
+
+            if config.domain_resolve_dns
+               and config.domain_resolve_dns ~= "" then
+                defaults.domain_resolve_dns = config.domain_resolve_dns
+            end
+
+            for field, value in pairs(defaults) do
+                local ok, err = cursor:set(
+                    "xray_core",
+                    section,
+                    field,
+                    tostring(value)
+                )
+
+                if not ok then
+                    error(
+                        "cannot initialize new server field " ..
+                        field .. ": " .. tostring(err)
+                    )
+                end
+            end
+
+            set_target_fields(cursor, section, row.target)
+
+        elseif row.action == "update" then
+            if not row.section or row.section == "" then
+                error(
+                    "existing server section missing for alias " ..
+                    tostring(row.alias)
+                )
+            end
+
+            set_target_fields(cursor, row.section, row.target)
+
+        elseif row.action == "mark_missing" then
+            if not row.section or row.section == "" then
+                error(
+                    "existing server section missing for missing marker " ..
+                    tostring(row.alias)
+                )
+            end
+
+            local ok, err = cursor:set(
+                "xray_core",
+                row.section,
+                "subscription_missing",
+                "1"
+            )
+
+            if not ok then
+                error(
+                    "cannot mark missing server " ..
+                    tostring(row.alias) .. ": " .. tostring(err)
+                )
+            end
+
+        elseif row.action == "delete" then
+            if not row.section or row.section == "" then
+                error(
+                    "existing server section missing for deletion " ..
+                    tostring(row.alias)
+                )
+            end
+
+            local ok, err = cursor:delete(
+                "xray_core",
+                row.section
+            )
+
+            if ok == false then
+                error(
+                    "cannot delete server section " ..
+                    tostring(row.section) .. ": " .. tostring(err)
+                )
+            end
+        end
+    end
+
+    if next(delete_cfgs) ~= nil then
+        if remove_deleted_cfg_refs(
+            cursor,
+            "xray_core",
+            delete_cfgs
+        ) then
+            core_changed = true
+        end
+
+        ext_changed = remove_deleted_cfg_refs(
+            cursor,
+            "xray_ext",
+            delete_cfgs
+        )
+    end
+
+    return core_changed, ext_changed, delete_cfgs, delete_rows
+end
+
+
+local function commit_subscription_apply(
+    cursor,
+    ext_changed,
+    core_changed
+)
+    -- Preserve the existing commit order:
+    -- clean xray_ext references before deleting xray_core servers.
+
+    if ext_changed then
+        local committed, commit_error =
+            cursor:commit("xray_ext")
+
+        if not committed then
+            return false,
+                "could not commit xray_ext balancer-list cleanup: " ..
+                tostring(commit_error)
+        end
+    end
+
+    if core_changed then
+        local committed, commit_error =
+            cursor:commit("xray_core")
+
+        if not committed then
+            return false,
+                "could not commit xray_core: " ..
+                tostring(commit_error)
+        end
+    end
+
+    return true
+end
+
+
+local function commit_subscription_transaction(pending)
+    if type(pending) ~= "table"
+        or type(pending.plan) ~= "table"
+        or type(pending.config) ~= "table" then
+        return false, "invalid pending subscription transaction"
+    end
+
+    local ext_id = tostring(pending.ext_id or "")
+
+    if ext_id == "" then
+        return false, "missing subscription ID"
+    end
+
+    local cursor = uci.cursor()
+
+    local core_changed = false
+    local ext_changed = false
+    local delete_cfgs = {}
+    local delete_rows = {}
+
+    local ok, stage_error = pcall(function()
+        core_changed, ext_changed, delete_cfgs, delete_rows =
+            stage_subscription_plan_rows(
+                cursor,
+                pending.config,
+                ext_id,
+                pending.plan,
+                false
+            )
+
+        local metadata_ok, metadata_changed_or_error =
+            stage_subscription_metadata(
+                cursor,
+                ext_id,
+                pending.metadata
+            )
+
+        if not metadata_ok then
+            error(
+                "cannot stage subscription metadata: " ..
+                tostring(metadata_changed_or_error)
+            )
+        end
+
+        ext_changed =
+            ext_changed or metadata_changed_or_error == true
+
+        local saved, save_error =
+            stage_subscription_last_update(
+                cursor,
+                ext_id,
+                pending.now
+            )
+
+        if not saved then
+            error(
+                "cannot stage last_update: " ..
+                tostring(save_error)
+            )
+        end
+
+        -- last_update always belongs to this final commit.
+        ext_changed = true
+    end)
+
+    if not ok then
+        return false,
+            "cannot stage final subscription transaction: " ..
+            tostring(stage_error)
+    end
+
+    local committed, commit_error =
+        commit_subscription_apply(
+            cursor,
+            ext_changed,
+            core_changed
+        )
+
+    if not committed then
+        return false, commit_error
+    end
+
+    -- Queue runtime removals only after the persistent deletion succeeded.
+    if #delete_rows > 0 then
+        local runtime = get_runtime_outbounds()
+
+        for _, row in ipairs(delete_rows) do
+            for _, list_name in ipairs(BALANCER_LIST_FIELDS) do
+                local tag =
+                    list_name .. "@balancer_outbound:" .. row.section
+
+                if not runtime or runtime.tags[tag] then
+                    pending_runtime_removals[tag] = {
+                        tag = tag,
+                        last_log = 0
+                    }
+                end
+            end
+
+            local torrent_selected = false
+
+            for _, cfg in ipairs(pending.config.torrent_servers or {}) do
+                if tostring(cfg) == tostring(row.section) then
+                    torrent_selected = true
+                    break
+                end
+            end
+
+            for _, list_name in ipairs({
+                "torrent_tcp",
+                "torrent_udp"
+            }) do
+                local tag =
+                    list_name .. "@balancer_outbound:" .. row.section
+
+                if torrent_selected or (runtime and runtime.tags[tag]) then
+                    pending_runtime_removals[tag] = {
+                        tag = tag,
+                        last_log = 0
+                    }
+                end
+            end
+        end
+    end
+
+    print(
+        "xray_extd: SUBSCRIPTION COMMIT OK ext_id=" ..
+        ext_id ..
+        " add=" .. tostring(pending.plan.add) ..
+        " update=" .. tostring(pending.plan.update) ..
+        " delete=" .. tostring(pending.plan.delete)
+    )
+
+    return true
+end
+
+
 local function apply_subscription_plan(
     config,
     ext_id,
@@ -4407,123 +4710,41 @@ local function apply_subscription_plan(
     metadata
 )
     local cursor = uci.cursor()
-    local delete_cfgs = {}
-    local delete_rows = {}
-    for _, row in ipairs(plan.rows) do
-        if row.action == "delete" and row.section then
-            delete_cfgs[tostring(row.section)] = true
-            delete_rows[#delete_rows + 1] = row
-        end
-    end
 
-    local core_changed = (plan.add + plan.update + plan.mark_missing + plan.delete) > 0
-    local ext_changed = false
     local ok, apply_error = pcall(function()
-        for _, row in ipairs(plan.rows) do
-            if row.action == "add" then
-                local section = cursor:add("xray_core", "servers")
-                if not section or section == "" then
-                    error("UCI could not allocate a servers section")
-                end
-
-                row.section = section
-
-                local defaults = {
-                    alias = row.alias,
-                    ext_id = tostring(ext_id),
-                    auto = "1",
-                    domain_strategy = config.domain_strategy or "UseIP",
-                    domain_resolve_dns_method =
-                        config.domain_resolve_dns_method or "udp",
-                    dialer_proxy = "disabled"
-                }
-
-                -- Resolver configuration is global default for newly imported
-                -- servers only; existing per-server settings remain untouched.
-                if config.domain_resolve_dns
-                   and config.domain_resolve_dns ~= "" then
-                    defaults.domain_resolve_dns = config.domain_resolve_dns
-                end
-
-                for field, value in pairs(defaults) do
-                    local set_ok, set_error = cursor:set(
-                        "xray_core", section, field, tostring(value)
-                    )
-                    if not set_ok then
-                        error("cannot initialize new server field " .. field ..
-                            ": " .. tostring(set_error))
-                    end
-                end
-
-                set_target_fields(cursor, section, row.target)
-
-            elseif row.action == "update" then
-                if not row.section or row.section == "" then
-                    error("existing server section missing for alias " .. tostring(row.alias))
-                end
-                set_target_fields(cursor, row.section, row.target)
-
-            elseif row.action == "mark_missing" then
-                if not row.section or row.section == "" then
-                    error("existing server section missing for missing marker " .. tostring(row.alias))
-                end
-                local set_ok, set_error = cursor:set(
-                    "xray_core", row.section, "subscription_missing", "1"
-                )
-                if not set_ok then
-                    error("cannot mark missing server " .. tostring(row.alias) ..
-                        ": " .. tostring(set_error))
-                end
-
-            elseif row.action == "delete" then
-                if not row.section or row.section == "" then
-                    error("existing server section missing for deletion " .. tostring(row.alias))
-                end
-                local delete_ok, delete_error = cursor:delete(
-                    "xray_core", row.section
-                )
-                if delete_ok == false then
-                    error("cannot delete server section " .. tostring(row.section) ..
-                        ": " .. tostring(delete_error))
-                end
-            end
-        end
-
-        if next(delete_cfgs) ~= nil then
-            -- Remove all references from both primary and backup UCI lists.
-            if remove_deleted_cfg_refs(cursor, "xray_core", delete_cfgs) then
-                core_changed = true
-            end
-            ext_changed = remove_deleted_cfg_refs(cursor, "xray_ext", delete_cfgs)
-        end
+        stage_subscription_plan_rows(
+            cursor,
+            config,
+            ext_id,
+            plan,
+            true
+        )
     end)
 
     if not ok then
-        return false, "could not stage UCI changes: " .. tostring(apply_error), false
+        return false,
+            "could not stage UCI changes: " .. tostring(apply_error),
+            false
     end
 
-    -- There is no cross-config UCI transaction. Commit backup-list cleanup first:
-    -- if it fails, retain the servers and do not commit their deletion.
-    if ext_changed then
-        local committed, commit_error = cursor:commit("xray_ext")
-        if not committed then
-            return false, "could not commit xray_ext balancer-list cleanup: " ..
-                tostring(commit_error), false
+    -- Snapshot the staged candidate state, not the pre-APPLY config.
+    local candidate_config = read_xray_config(cursor)
+
+    -- Replay the staged plan through the dedicated final COMMIT path.
+    local health_groups =
+        get_subscription_health_groups(candidate_config, ext_id)
+
+        if pending_subscription_apply[ext_id]
+            and not pending_subscription_apply[ext_id].health_timed_out then
+            return false,
+                "subscription already has a pending APPLY transaction",
+                false
         end
-    end
 
-    if core_changed then
-        local committed, commit_error = cursor:commit("xray_core")
-        if not committed then
-            return false, "could not commit xray_core: " ..
-                tostring(commit_error), false
-        end
-    end
-
-    -- Verify mark/delete results with a fresh UCI cursor. This distinguishes
+    -- Verify staged changes using the same UCI cursor. This distinguishes
     -- a successful set/delete + commit call from the state actually visible in UCI.
     if plan.mark_missing > 0 or plan.clear_missing > 0 or plan.delete > 0 then
-        local verify_cursor = uci.cursor()
+        local verify_cursor = cursor
         for _, row in ipairs(plan.rows) do
             if row.action == "mark_missing" then
                 local actual = verify_cursor:get(
@@ -4585,56 +4806,68 @@ local function apply_subscription_plan(
         end
     end
 
-    -- Queue API removals only after the UCI deletion was committed. Check the
-    -- current runtime once and schedule exactly the deleted server's existing
-    -- outbound tags; if runtime is unavailable, queue all four tags for retry.
-    if #delete_rows > 0 then
-        local runtime = get_runtime_outbounds()
-        for _, row in ipairs(delete_rows) do
-            for _, list_name in ipairs(BALANCER_LIST_FIELDS) do
-                local tag = list_name .. "@balancer_outbound:" .. row.section
-                if not runtime or runtime.tags[tag] then
-                    pending_runtime_removals[tag] = {
-                        tag = tag,
-                        last_log = 0
-                    }
+    if next(health_groups) ~= nil then
+        local candidate_subscription =
+            candidate_config.subscriptions[tostring(ext_id)]
+
+        local live_confirm =
+            candidate_subscription
+            and candidate_subscription.role == "backup"
+            and candidate_config.backup_subscription_live_confirm
+            or candidate_config.subscription_live_confirm
+
+        pending_subscription_apply[ext_id] = {
+            ext_id = tostring(ext_id),
+            cursor = cursor,
+            config = candidate_config,
+            plan = plan,
+            metadata = metadata,
+            now = now,
+            health_groups = health_groups,
+            live_confirm = live_confirm,
+            live_checks = {},
+            dead_checks = {}
+        }
+
+        print(
+            "xray_extd: SUBSCRIPTION APPLY STAGED ext_id=" ..
+            tostring(ext_id) ..
+            " health_groups=" ..
+            tostring(table.concat((function()
+                local names = {}
+                for name, _ in pairs(health_groups) do
+                    names[#names + 1] = name
                 end
-            end
+                table.sort(names)
+                return names
+            end)(), ","))
+        )
 
-            local torrent_selected = false
+    else
+        -- No selected outbounds: no HEALTH wait is required.
+        local committed, commit_error =
+            commit_subscription_transaction({
+                ext_id = ext_id,
+                config = candidate_config,
+                plan = plan,
+                metadata = metadata,
+                now = now
+            })
 
-            for _, cfg in ipairs(config and config.torrent_servers or {}) do
-                if tostring(cfg) == tostring(row.section) then
-                    torrent_selected = true
-                    break
-                end
-            end
-
-            for _, list_name in ipairs({
-                "torrent_tcp",
-                "torrent_udp"
-            }) do
-                local tag =
-                    list_name .. "@balancer_outbound:" .. row.section
-
-                if torrent_selected or (runtime and runtime.tags[tag]) then
-                    pending_runtime_removals[tag] = {
-                        tag = tag,
-                        last_log = 0
-                    }
-                end
-            end
-
+        if not committed then
+            return false, commit_error, false
         end
+
+        pending_subscription_apply[ext_id] = nil
     end
 
     -- Refresh only actual outbound field changes in primary lists. A change to
     -- subscription_missing alone is metadata and must not churn a live tunnel.
     local groups = {
-        { list_name = "tcp_balancer_v4", list = config and config.tcp_v4 },
-        { list_name = "tcp_balancer_v6", list = config and config.tcp_v6 },
-        { list_name = "udp_balancer_v4", list = config and config.udp_v4 },
-        { list_name = "udp_balancer_v6", list = config and config.udp_v6 }
+        { list_name = "tcp_balancer_v4", list = candidate_config.tcp_v4 },
+        { list_name = "tcp_balancer_v6", list = candidate_config.tcp_v6 },
+        { list_name = "udp_balancer_v4", list = candidate_config.udp_v4 },
+        { list_name = "udp_balancer_v6", list = candidate_config.udp_v6 }
     }
 
     for _, row in ipairs(plan.rows) do
@@ -4643,21 +4876,24 @@ local function apply_subscription_plan(
                 for _, cfg in ipairs(group.list or {}) do
                     if cfg == row.section then
                         local tag = group.list_name .. "@balancer_outbound:" .. row.section
-                        pending_runtime_rebuilds[tag] = {
-                            tag = tag,
-                            list_name = group.list_name,
-                            cfg = row.section,
-                            phase = "check",
-                            last_log = 0
-                        }
+						pending_runtime_rebuilds[tag] = {
+						    tag = tag,
+						    list_name = group.list_name,
+						    cfg = row.section,
+						    cursor = cursor,
+						    ext_id = tostring(ext_id),
+						    health_required = true,
+						    phase = "check",
+						    last_log = 0
+						}
                     end
                 end
             end
 
             local torrent_selected = false
 
-            if config and config.torrent_mode == "selected" then
-                for _, cfg in ipairs(config.torrent_servers or {}) do
+            if candidate_config.torrent_mode == "selected" then
+                for _, cfg in ipairs(candidate_config.torrent_servers or {}) do
                     if tostring(cfg) == tostring(row.section) then
                         torrent_selected = true
                         break
@@ -4673,13 +4909,15 @@ local function apply_subscription_plan(
                     local tag =
                         list_name .. "@balancer_outbound:" .. row.section
 
-                    pending_runtime_rebuilds[tag] = {
-                        tag = tag,
-                        list_name = list_name,
-                        cfg = row.section,
-                        phase = "check",
-                        last_log = 0
-                    }
+						pending_runtime_rebuilds[tag] = {
+						    tag = tag,
+						    list_name = list_name,
+						    cfg = row.section,
+						    cursor = cursor,
+						    ext_id = tostring(ext_id),
+						    phase = "check",
+						    last_log = 0
+						}
                 end
             end
 
@@ -4690,49 +4928,9 @@ local function apply_subscription_plan(
         process_pending_runtime_rebuilds(os.time()) +
         process_pending_runtime_removals(os.time())
 
-	-- Prepare subscription metadata and last_update together.
-	-- Use a fresh cursor because an earlier xray_ext cleanup commit
-	-- may already have happened during this transaction.
-	local metadata_cursor = uci.cursor()
-
-	local meta_ok, meta_changed_or_error =
-	    stage_subscription_metadata(
-	        metadata_cursor,
-	        ext_id,
-	        metadata
-	    )
-
-	if not meta_ok then
-	    print(
-	        "xray_extd: subscription metadata staging failed ext_id=" ..
-	        tostring(ext_id) ..
-	        " error=" .. tostring(meta_changed_or_error)
-	    )
-	end
-
-	local saved, save_error = stage_subscription_last_update(
-	    metadata_cursor,
-	    ext_id,
-	    now
-	)
-
-	if not saved then
-	    return false, save_error, runtime_sync_pending > 0
-	end
-
-	-- Metadata and last_update are now persisted together.
-	local committed, commit_error =
-	    metadata_cursor:commit("xray_ext")
-
-	if not committed then
-	    return false,
-	        "cannot commit xray_ext subscription metadata/last_update: " ..
-	        tostring(commit_error),
-	        runtime_sync_pending > 0
-	end
-
 	return true, nil, runtime_sync_pending > 0
 end
+
 
 local function process_one_pending_runtime_removal(tag, state, now)
     if state.next_retry and now < state.next_retry then
@@ -4828,7 +5026,10 @@ local function process_one_pending_runtime_rebuild(tag, state, now)
             return false
         end
 
-        local server = find_server_by_cfg(state.cfg)
+        local server = find_server_by_cfg(
+            state.cfg,
+            state.cursor
+        )
         local outbound = server and build_outbound(server, state.list_name) or nil
         if not outbound then
             state.next_retry = now + 10
@@ -4880,6 +5081,197 @@ process_pending_runtime_rebuilds = function(now)
         end
     end
     return pending
+end
+
+
+local function subscription_runtime_rebuilds_pending(ext_id)
+    local target_ext_id = tostring(ext_id)
+
+    for _, state in pairs(pending_runtime_rebuilds) do
+        if state.health_required == true
+            and tostring(state.ext_id or "") == target_ext_id then
+            return true
+        end
+    end
+
+    return false
+end
+
+
+function build_backup_probe_config_with_pending(config)
+    local result = {
+        server_meta = {},
+        backup_tcp_v4 = {}
+    }
+
+    -- Start with the currently committed backup configuration.
+    for cfg, server in pairs(config.server_meta or {}) do
+        result.server_meta[cfg] = server
+    end
+
+    for _, cfg in ipairs(config.backup_tcp_v4 or {}) do
+        result.backup_tcp_v4[#result.backup_tcp_v4 + 1] =
+            tostring(cfg)
+    end
+
+    -- Overlay each pending backup subscription independently.
+    for ext_id, pending in pairs(pending_subscription_apply) do
+        local candidate = pending.config
+
+        local subscription =
+            candidate
+            and candidate.subscriptions
+            and candidate.subscriptions[tostring(ext_id)]
+
+        if subscription and subscription.role == "backup" then
+            local target_ext_id = tostring(ext_id)
+            local retained = {}
+
+            -- Remove the committed servers belonging to this subscription.
+            for _, cfg in ipairs(result.backup_tcp_v4) do
+                local server = result.server_meta[tostring(cfg)]
+
+                if not server
+                    or tostring(server.ext_id or "") ~= target_ext_id then
+                    retained[#retained + 1] = tostring(cfg)
+                end
+            end
+
+            result.backup_tcp_v4 = retained
+
+            for cfg, server in pairs(result.server_meta) do
+                if tostring(server.ext_id or "") == target_ext_id then
+                    result.server_meta[cfg] = nil
+                end
+            end
+
+            -- Add the candidate server metadata for this subscription.
+            for cfg, server in pairs(candidate.server_meta or {}) do
+                if tostring(server.ext_id or "") == target_ext_id then
+                    result.server_meta[cfg] = server
+                end
+            end
+
+            -- Add only its candidate backup TCP IPv4 selections.
+            for _, value in ipairs(candidate.backup_tcp_v4 or {}) do
+                local cfg = tostring(value)
+                local server = candidate.server_meta
+                    and candidate.server_meta[cfg]
+
+                if server
+                    and tostring(server.ext_id or "") == target_ext_id then
+                    result.backup_tcp_v4[#result.backup_tcp_v4 + 1] = cfg
+                end
+            end
+        end
+    end
+
+    return result
+end
+
+
+function process_pending_subscription_applies(health_results, now)
+    now = tonumber(now) or os.time()
+
+    for ext_id, pending in pairs(pending_subscription_apply) do
+        local subscription =
+            pending.config
+            and pending.config.subscriptions
+            and pending.config.subscriptions[tostring(ext_id)]
+
+        local role = subscription and subscription.role or "primary"
+
+        if not pending.health_timed_out
+            and not subscription_runtime_rebuilds_pending(ext_id) then
+
+            -- Start the HEALTH window only after all required
+            -- runtime RMO/ADO rebuilds have completed.
+            if not pending.health_started_at then
+                pending.health_started_at = now
+                pending.health_deadline = now + AUTO_UPDATE_DELAY
+
+                print(
+                    "xray_extd: SUBSCRIPTION HEALTH START ext_id=" ..
+                    tostring(ext_id) ..
+                    " timeout=" .. tostring(AUTO_UPDATE_DELAY) .. "s"
+                )
+            end
+
+            local ready = update_pending_subscription_apply_health(
+                pending,
+                health_results
+            )
+
+            if ready then
+                local committed, commit_error =
+                    commit_subscription_transaction(pending)
+
+                if committed then
+                    pending_subscription_apply[ext_id] = nil
+
+                    last_subscription_fetch[ext_id] = now
+                    clear_subscription_retry_state(ext_id)
+                    finish_manual_refresh_target(ext_id, true)
+
+                    print(
+                        "xray_extd: SUBSCRIPTION HEALTH COMMIT OK ext_id=" ..
+                        tostring(ext_id)
+                    )
+
+                else
+                    -- Keep the active candidate and its probe overlay.
+                    -- Allow the normal commit-failure retry to fetch again.
+                    pending.health_timed_out = true
+
+                    print(
+                        "xray_extd: SUBSCRIPTION COMMIT FAILED ext_id=" ..
+                        tostring(ext_id) ..
+                        " error=" .. tostring(commit_error)
+                    )
+
+                    schedule_subscription_retry(
+                        pending.config,
+                        ext_id,
+                        role,
+                        now,
+                        false
+                    )
+
+                    finish_manual_refresh_target(ext_id, false)
+                end
+
+            elseif now >= pending.health_deadline then
+                -- The candidate did not become healthy in its five-minute
+                -- window. Keep it active; immediately fetch another candidate.
+                pending.health_timed_out = true
+
+                print(
+                    "xray_extd: SUBSCRIPTION HEALTH TIMEOUT ext_id=" ..
+                    tostring(ext_id) ..
+                    " elapsed=" ..
+                    tostring(now - pending.health_started_at) ..
+                    "s next=immediate"
+                )
+
+                local queued = queue_update_request(
+                    pending.config,
+                    tostring(ext_id),
+                    SUBSCRIPTION_HEALTH_RETRY_REASON,
+                    role,
+                    0
+                )
+
+                if not queued then
+                    print(
+                        "xray_extd: SUBSCRIPTION HEALTH RETRY REJECTED ext_id=" ..
+                        tostring(ext_id)
+                    )
+
+                    finish_manual_refresh_target(ext_id, false)
+                end
+            end
+        end
+    end
 end
 
 
@@ -5004,7 +5396,13 @@ local function process_subscription_fetch_result(
                     result.metadata
                 )
 
-            if applied then
+            if applied and pending_subscription_apply[ext_id] then
+                print(
+                    "xray_extd: UPDATE STAGED ext_id=" .. ext_id ..
+                    " state=waiting_health_commit"
+                )
+
+            elseif applied then
                 last_subscription_fetch[ext_id] = now
 
                 clear_subscription_retry_state(ext_id)
@@ -5542,201 +5940,31 @@ end
 
 
 -- ============================================================
--- Persistent router identity for subscription requests
+-- Router identity for subscription requests
 -- ============================================================
 
-local ROUTER_DEVICE_ID_PATH = "/etc/xray_ext/device_id"
-local router_subscription_identity_cache = nil
+local subscription_identity = nil
 
-local function read_router_identity_file(path)
-    local file = io.open(path, "r")
-
-    if not file then
-        return nil
-    end
-
-    local value = file:read("*a") or ""
-    file:close()
-
-    return trim(value)
-end
-
-local function valid_router_device_id(value)
-    return type(value) == "string"
-        and #value == 16
-        and value:match("^[0-9a-f]+$") ~= nil
-end
-
-local function get_router_device_id()
-    local current = read_router_identity_file(ROUTER_DEVICE_ID_PATH)
-
-    if valid_router_device_id(current) then
-        return current
-    end
-
-    local mkdir_result = os.execute(
-        "mkdir -p /etc/xray_ext >/dev/null 2>&1"
+do
+    local loaded, module = pcall(
+        dofile,
+        "/usr/libexec/xray_extd/xray_subscription_identity.lua"
     )
 
-    if mkdir_result ~= 0 and mkdir_result ~= true then
-        return nil, "cannot create /etc/xray_ext"
+    if loaded
+       and type(module) == "table"
+       and type(module.get) == "function" then
+
+        subscription_identity = module
+
+        print("xray_extd: subscription identity module loaded")
+
+    else
+        print(
+            "xray_extd: subscription identity module unavailable: " ..
+            tostring(loaded and "get() missing" or module)
+        )
     end
-
-    local uuid_pipe = io.popen(
-        "cat /proc/sys/kernel/random/uuid 2>/dev/null",
-        "r"
-    )
-
-    if not uuid_pipe then
-        return nil, "cannot generate router UUID"
-    end
-
-    local uuid = uuid_pipe:read("*a") or ""
-    uuid_pipe:close()
-
-    local device_id = uuid
-        :gsub("[^0-9a-fA-F]", "")
-        :sub(1, 16)
-        :lower()
-
-    if not valid_router_device_id(device_id) then
-        return nil, "generated router UUID is invalid"
-    end
-
-    local temp_path =
-        ROUTER_DEVICE_ID_PATH .. ".tmp." .. device_id
-
-    local file, open_error = io.open(temp_path, "w")
-
-    if not file then
-        return nil, "cannot create router ID file: " ..
-            tostring(open_error)
-    end
-
-    local write_ok, write_error =
-        file:write(device_id, "\n")
-
-    local close_ok, close_error = file:close()
-
-    if not write_ok or not close_ok then
-        os.remove(temp_path)
-
-        return nil, "cannot write router ID: " ..
-            tostring(write_error or close_error)
-    end
-
-    local chmod_result = os.execute(
-        "chmod 600 " .. shell_quote(temp_path) ..
-        " >/dev/null 2>&1"
-    )
-
-    if chmod_result ~= 0 and chmod_result ~= true then
-        os.remove(temp_path)
-        return nil, "cannot protect router ID file"
-    end
-
-    local rename_ok, rename_error =
-        os.rename(temp_path, ROUTER_DEVICE_ID_PATH)
-
-    if not rename_ok then
-        os.remove(temp_path)
-
-        -- Another invocation may have created the ID.
-        current = read_router_identity_file(ROUTER_DEVICE_ID_PATH)
-
-        if valid_router_device_id(current) then
-            return current
-        end
-
-        return nil, "cannot save router ID: " ..
-            tostring(rename_error)
-    end
-
-    return device_id
-end
-
-local function get_router_subscription_identity()
-    if router_subscription_identity_cache then
-        return router_subscription_identity_cache
-    end
-
-    local device_id, id_error = get_router_device_id()
-
-    if not device_id then
-        return nil, id_error
-    end
-
-    -- Read the actual GNU Wget version installed on the device.
-    local wget_pipe = io.popen(
-        "/usr/bin/wget --version 2>/dev/null",
-        "r"
-    )
-
-    local wget_first_line = ""
-
-    if wget_pipe then
-        wget_first_line = wget_pipe:read("*l") or ""
-        wget_pipe:close()
-    end
-
-    local wget_version =
-        wget_first_line:match("^GNU Wget%s+(.+)$")
-
-    local user_agent = "Wget"
-
-    if wget_version and trim(wget_version) ~= "" then
-        user_agent = "Wget/" .. trim(wget_version)
-    end
-
-    -- OpenWrt release.
-    local os_version = "unknown"
-    local release_file = io.open("/etc/openwrt_release", "r")
-
-    if release_file then
-        for line in release_file:lines() do
-            local value = line:match("^DISTRIB_RELEASE=(.*)$")
-
-            if value then
-                value = value:gsub("^['\"]", "")
-                value = value:gsub("['\"]$", "")
-                value = trim(value)
-
-                if value ~= "" then
-                    os_version = value
-                    break
-                end
-            end
-        end
-
-        release_file:close()
-    end
-
-    -- Actual hardware model.
-    local model = read_router_identity_file("/tmp/sysinfo/model")
-
-    if not model or model == "" then
-        model = "OpenWrt device"
-    end
-
-    -- Never allow line breaks inside HTTP header values.
-    model = model:gsub("[\r\n]", " ")
-
-    router_subscription_identity_cache = {
-        user_agent = user_agent,
-        hwid = device_id,
-        device_os = "OpenWrt",
-        os_version = os_version,
-        model = model
-    }
-
-    print(
-        "xray_extd: subscription identity initialized" ..
-        " os=" .. os_version ..
-        " model=" .. model ..
-        " user_agent=" .. user_agent
-    )
-
-    return router_subscription_identity_cache
 end
 
 
@@ -5772,8 +6000,13 @@ local function start_subscription_download(
         return nil, "cannot allocate temporary headers file"
     end
 
-    local identity, identity_error =
-        get_router_subscription_identity()
+	local identity, identity_error
+
+	if subscription_identity then
+	    identity, identity_error = subscription_identity.get()
+	else
+	    identity_error = "subscription identity module is unavailable"
+	end
 
     if not identity then
         os.remove(body_path)
@@ -6120,6 +6353,21 @@ dispatch_pending_subscription_fetches = function(config, now)
                 end
 
                 pending_update_requests[ext_id] = nil
+
+            elseif pending_subscription_apply[ext_id]
+                and not pending_subscription_apply[ext_id].health_timed_out then
+                -- Keep the request queued until this subscription's
+                -- pending APPLY reaches final COMMIT or is discarded.
+                if not request.pending_apply_wait_logged then
+                    print(
+                        "xray_extd: UPDATE DEFERRED ext_id=" ..
+                        ext_id ..
+                        " reason=pending APPLY awaits HEALTH/COMMIT"
+                    )
+
+                    request.pending_apply_wait_logged = true
+                end
+
             else
                 local sub =
                     config.subscriptions and
@@ -6132,12 +6380,18 @@ dispatch_pending_subscription_fetches = function(config, now)
 				    request.reasons[SUBSCRIPTION_RETRY_REASON] == true and
 				    subscription_can_retry_update(sub, request.role, ext_id)
 
-				local allowed =
-				    (is_manual_request and
-				        subscription_can_manual_update(sub, sub and sub.role)) or
-				    is_subscription_retry or
-				    subscription_can_auto_update(sub, sub and sub.role)
+                local is_subscription_health_retry =
+                    request.reasons[SUBSCRIPTION_HEALTH_RETRY_REASON] == true
+                    and sub
+                    and sub.enabled
+                    and sub.role == request.role
 
+                local allowed =
+                    (is_manual_request and
+                        subscription_can_manual_update(sub, sub and sub.role)) or
+                    is_subscription_retry or
+                    is_subscription_health_retry or
+                    subscription_can_auto_update(sub, sub and sub.role)
                 if not allowed then
                     pending_update_requests[ext_id] = nil
 
@@ -6314,7 +6568,8 @@ request_has_health_update_reason = function(request)
     -- Explicit user action and failed-download retries must not be delayed
     -- by health recovery confirmation.
     if request.reasons[MANUAL_REFRESH_REASON] == true
-       or request.reasons[SUBSCRIPTION_RETRY_REASON] == true then
+       or request.reasons[SUBSCRIPTION_RETRY_REASON] == true
+       or request.reasons[SUBSCRIPTION_HEALTH_RETRY_REASON] == true then
         return false
     end
 
@@ -6947,8 +7202,14 @@ local function heartbeat()
     process_pending_runtime_rebuilds(os.time())
     process_pending_runtime_removals(os.time())
 
+    local backup_probe_config =
+        build_backup_probe_config_with_pending(config)
+
     local backup_probe_tcp_v4_cfgs =
-        reconcile_backup_tcp_v4_probes(config, os.time())
+        reconcile_backup_tcp_v4_probes(
+            backup_probe_config,
+            os.time()
+        )
 
     local observatory =
         get_observatory(
@@ -7002,6 +7263,14 @@ local function heartbeat()
             "udp_balancer_v6@balancer_outbound:",
             observatory
         )
+
+    process_pending_subscription_applies({
+        backup_tcp_v4 = backup_probe_tcp_v4,
+        tcp_v4 = primary_tcp_v4,
+        tcp_v6 = primary_tcp_v6,
+        udp_v4 = primary_udp_v4,
+        udp_v6 = primary_udp_v6
+    }, os.time())
 
     -- log_observatory_list("PRIMARY TCP v4", primary_tcp_v4)
     -- log_observatory_list("PRIMARY UDP v4", primary_udp_v4)

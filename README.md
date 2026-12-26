@@ -8,7 +8,9 @@ The extension works alongside the original `luci-app-xray` package. It does not 
 
 - **Subscription management** — import and update server subscriptions, track subscription metadata and handle missing or changed servers.
 - **Multiple subscription formats** — plain-text URI lists, Base64-encoded URI lists and JSON Xray configurations.
-- **Adaptive subscription retries** — retry failed subscriptions every five minutes during the first hour, then once per hour until recovery.
+- **Router identity** — include router hardware and software information in subscription requests.
+- **Candidate health confirmation** — apply updated server parameters to the running Xray instance and wait for health confirmation before committing persistent configuration.
+- **Adaptive subscription retries** — retry ordinary update failures every five minutes during the first hour, then once per hour until recovery.
 - **Smart manual refresh** — refresh only failed subscriptions during the initial retry window, then allow a full refresh of all enabled subscriptions.
 - **Server health monitoring** — monitor primary and backup servers, with configurable confirmation thresholds to avoid reacting to short-lived state changes.
 - **Automatic failover** — dynamically add backup outbounds when a primary group becomes unavailable and remove them when normal operation is restored.
@@ -37,6 +39,8 @@ xray_extd daemon
      +---- Subscription parsers
      |
      +---- Subscription retry manager
+     |
+     +---- Candidate APPLY / HEALTH / COMMIT
      |
      +---- Server health monitoring
      |
@@ -74,12 +78,21 @@ Subscriptions may contain:
 - Plain-text protocol URI lists.
 - Base64-encoded URI lists.
 - JSON arrays containing Xray configuration objects.
+- A single JSON Xray configuration object.
 
-Supported subscription protocols include VLESS, Hysteria 2 and Shadowsocks, including Shadowsocks 2022.
+Supported subscription protocols include:
+
+- VLESS (`vless://`)
+- Hysteria 2 (`hysteria2://`)
+- Shadowsocks (`ss://`)
+
+JSON subscriptions support VLESS, Hysteria 2 and Shadowsocks outbound configurations.
 
 Standard protocol settings are stored in the corresponding `luci-app-xray` UCI fields. Additional configuration is retained in `custom_config` where appropriate.
 
 Duplicate server aliases are matched by occurrence index rather than by alias alone. This helps preserve the correct relationship between subscription entries and existing UCI sections.
+
+The URI parser tracks unsupported entries. When a subscription contains protocols or non-comment lines that cannot be safely interpreted, the parser marks the result as unsafe for automatic deletion. This prevents an incomplete parse from being treated as proof that existing servers have disappeared from the subscription.
 
 ### Download and update pipeline
 
@@ -87,22 +100,76 @@ Subscription downloads use an asynchronous `uloop.process` pipeline:
 
 1. Up to three downloads can run concurrently.
 2. Results are processed sequentially.
-3. Each update follows the `PLAN → APPLY → COMMIT` sequence.
-4. Each subscription is tracked independently by its subscription ID (`ext_id`).
-5. Failed downloads and unsuccessful update operations enter the automatic retry system.
-6. A download has a 60-second deadline; a timed-out process is terminated, followed by a forced kill if necessary.
+3. Each subscription is tracked independently by its subscription ID (`ext_id`).
+4. Each successful download and parse produces an update plan.
+5. The candidate configuration is staged and applied to the running Xray instance.
+6. Applicable runtime server groups are monitored before persistent changes are committed.
+
+The candidate update follows this sequence:
+
+```text
+PLAN → APPLY → HEALTH → COMMIT
+```
+
+**PLAN** builds the update plan by comparing the received subscription with the existing configuration.
+
+**APPLY** stages the candidate UCI changes and updates the relevant running Xray outbounds through RMO/ADO. The candidate is not yet committed to persistent UCI configuration.
+
+**HEALTH** waits for the relevant selected server groups to confirm stable availability. Torrent outbounds do not participate in this confirmation.
+
+**COMMIT** saves the staged configuration only after the required health checks have succeeded.
+
+If a subscription has no selected active outbounds that require health confirmation, the HEALTH wait is skipped and the update can be committed immediately.
+
+Each download has a 60-second deadline. A timed-out process is terminated, followed by a forced kill if necessary.
 
 The downloader separates response data from HTTP headers and diagnostic output.
 
+### Candidate health confirmation
+
+A successful download and APPLY operation do not automatically mean that the new subscription data is ready to be committed.
+
+The daemon first updates the existing runtime outbounds with the candidate parameters through RMO/ADO. It then waits for the relevant health groups to confirm that the new parameters work.
+
+For a primary subscription, the applicable groups are:
+
+- `tcp_v4`
+- `tcp_v6`
+- `udp_v4`
+- `udp_v6`
+
+Only groups containing selected servers belonging to the subscription are included.
+
+For a backup subscription, health confirmation uses the dedicated `backup_tcp_v4` probe group.
+
+The default live confirmation threshold is nine consecutive `AVAILABLE` checks. A `DEAD` or `UNKNOWN` result resets the consecutive success count for that group. All applicable groups must reach their confirmation threshold before the transaction can be committed.
+
+Torrent TCP and UDP outbounds are updated when selected, but they are not included in subscription HEALTH confirmation. They must not block a subscription commit.
+
+The health confirmation window is limited to five minutes after the required runtime synchronization has completed.
+
+If the candidate does not pass health confirmation within that window:
+
+- The candidate is not committed to persistent UCI configuration.
+- The currently applied runtime candidate is not restored to the previous server parameters.
+- A new subscription fetch is queued immediately.
+- The next candidate is applied and evaluated through the same process.
+
+This avoids repeatedly restoring stale server parameters while a subscription provider is supplying updated connection data.
+
+A subscription with no selected active servers does not need to wait for HEALTH confirmation.
+
 ### Automatic retry policy
 
-Failed subscription updates use an adaptive retry schedule:
+Ordinary subscription update failures, such as download, parsing or APPLY failures, use an adaptive retry schedule:
 
 - During the first hour after the initial failure, the daemon retries every five minutes.
 - After one hour of continuous failures, the retry interval changes to once per hour.
-- Hourly retries continue indefinitely until the subscription is successfully updated.
+- Hourly retries continue until the subscription is successfully updated.
 - A successful update clears the retry history for that subscription.
 - Retry state is maintained separately for each subscription, so one subscription recovering does not affect another subscription's retry schedule.
+
+The ordinary retry schedule is separate from the candidate health timeout. When a candidate does not pass the five-minute HEALTH window, the next fetch is queued immediately rather than waiting for the ordinary download-failure interval.
 
 The retry mechanism is independent of the regular subscription update interval. An enabled subscription can continue receiving failure retries even when its normal update interval is set to manual.
 
@@ -136,21 +203,48 @@ This account is excluded from Xray transparent proxying through `xray_core.gener
 
 The option controls how downloads are executed; changing it does not require an Xray restart.
 
+### Router identity in subscription requests
+
+Subscription requests include router identity information supplied by the `xray_subscription_identity.lua` module.
+
+The module prepares the request User-Agent and the following HTTP headers:
+
+| Header | Information |
+|---|---|
+| `X-Hwid` | Router hardware identifier |
+| `X-Device-Os` | Operating system identifier |
+| `X-Ver-Os` | Operating system version |
+| `X-Device-Model` | Router device model |
+
+The daemon obtains the identity before starting a subscription download. If the identity module is unavailable or cannot provide the required values, the download is not started with incomplete identity headers.
+
 ### Subscription metadata
 
-Subscription metadata is stored in each subscription section
-of `/etc/config/xray_ext` as a single JSON-valued `subscription_meta`
-option.
+Subscription metadata is stored in each subscription section of `/etc/config/xray_ext` as a single JSON-valued `subscription_meta` option.
 
 The subscription update timestamp is stored separately in `last_update`.
 
-On startup, the daemon performs a one-time migration from the legacy
-`/etc/xray_ext/subscription_meta.json` file. Existing UCI metadata
-is preserved, and missing subscription metadata is restored from the
-legacy file. The legacy file is deleted only after successful migration
-and UCI commit.
+The legacy file:
 
-It may contain subscription title, web page URL, user information, update timestamp, support URL and announcement text.
+```text
+/etc/xray_ext/subscription_meta.json
+```
+
+is used only as a migration source for older installations. It is not the normal storage location for current subscription metadata.
+
+During migration:
+
+- Existing UCI metadata takes priority and is preserved.
+- Missing metadata is restored from the legacy file using the subscription ID (`ext_id`).
+- Staged UCI changes are committed before the legacy file is removed.
+- If the legacy file cannot be read or decoded, migration is not considered successful.
+- If legacy metadata exists but no subscription sections are configured, the file is retained.
+- If staging or committing migrated metadata fails, the file is retained.
+- If filesystem removal fails, the file remains in place.
+
+The legacy file is removed only after the migration pass has processed the configured subscription sections and all required UCI changes have been committed successfully. Existing UCI metadata is not overwritten by older JSON values.
+
+Metadata may contain the subscription title, web page URL, support URL, announcement text and user information such as upload, download, total traffic and expiration time.
 
 ## Health monitoring and failover
 
@@ -160,12 +254,16 @@ Failover is designed to avoid reacting to a single failed or successful probe. C
 
 Relevant options include:
 
-- `failover_dead_confirm`
-- `failover_live_confirm`
-- `subscription_dead_confirm`
-- `subscription_live_confirm`
-- `backup_subscription_dead_confirm`
-- `backup_subscription_live_confirm`
+| Option | Purpose |
+|---|---|
+| `failover_dead_confirm` | Consecutive dead checks before activating failover |
+| `failover_live_confirm` | Consecutive live checks before considering a group recovered |
+| `subscription_dead_confirm` | Dead confirmation threshold for primary subscription health |
+| `subscription_live_confirm` | Live confirmation threshold for primary subscription health |
+| `backup_subscription_dead_confirm` | Dead confirmation threshold for backup subscription health |
+| `backup_subscription_live_confirm` | Live confirmation threshold for backup subscription health |
+
+The default confirmation values are three consecutive dead checks and nine consecutive live checks.
 
 The daemon checks WAN link state before performing network-dependent work. WAN availability is based on the link state, not on a general Internet reachability test.
 
@@ -185,13 +283,21 @@ The `torrent_mode` option supports three modes:
 - **`direct`** — send BitTorrent traffic through the `direct` outbound.
 - **`selected`** — send BitTorrent TCP and UDP traffic through their dedicated balancers, using the servers selected in the LuCI interface.
 
-In `selected` mode, each selected Xray server receives separate runtime outbounds for Torrent TCP and Torrent UDP. The daemon reconciles the desired outbounds with the running Xray instance using the runtime Add Outbound (ADO) and Remove Outbound (RMO) operations. The two transport paths remain independent, allowing their health and selected-server state to be monitored separately.
+In `selected` mode, each selected Xray server receives separate runtime outbounds for Torrent TCP and Torrent UDP. The daemon reconciles the desired outbounds with the running Xray instance using runtime Add Outbound (ADO) and Remove Outbound (RMO) operations.
 
-The Balancers page displays Torrent TCP and Torrent UDP information when `selected` mode is active. It includes the selected server, Observatory delay/status and cumulative traffic counters. Traffic counters are totals accumulated since the current Xray process started, not instantaneous transfer speeds. The Direct traffic row remains available separately.
+The two transport paths remain independent, allowing their selected-server state and traffic counters to be monitored separately.
+
+The Balancers page displays Torrent TCP and Torrent UDP information when `selected` mode is active. It includes the selected server, Observatory delay/status and cumulative traffic counters.
+
+Traffic counters are totals accumulated since the current Xray process started, not instantaneous transfer speeds. The Direct traffic row remains available separately.
+
+Torrent groups are not part of subscription HEALTH confirmation. Their monitoring and traffic routing are separate from the primary and backup server health checks.
 
 ### BitTorrent client ports
 
-The LuCI settings helper shows matching port settings for µTorrent and qBittorrent. Use a fixed incoming connection port and configure the client's outgoing port range to match the values displayed by Xray Extender. The current defaults are:
+The LuCI settings helper shows matching port settings for µTorrent and qBittorrent. Use a fixed incoming connection port and configure the client's outgoing port range to match the values displayed by Xray Extender.
+
+The current defaults are:
 
 - Incoming connections: `42000`.
 - Outgoing ports: `41000`–`41999`.
@@ -228,13 +334,20 @@ Place the following code in the `luci-app-xray` **Custom Configuration Hook**:
 
 ```javascript
 return function(config) {
-    if (config.routing && config.routing.balancers) {
-        for (let balancer in config.routing.balancers) {
+    const balancers =
+        config.routing && config.routing.balancers;
+
+    if (Array.isArray(balancers)) {
+        for (const balancer of balancers) {
+            if (!balancer || typeof balancer !== "object") {
+                continue;
+            }
+
             if (
-                balancer.tag == "tcp_outbound_v4" ||
-                balancer.tag == "udp_outbound_v4" ||
-                balancer.tag == "tcp_outbound_v6" ||
-                balancer.tag == "udp_outbound_v6"
+                balancer.tag === "tcp_outbound_v4" ||
+                balancer.tag === "udp_outbound_v4" ||
+                balancer.tag === "tcp_outbound_v6" ||
+                balancer.tag === "udp_outbound_v6"
             ) {
                 balancer.fallbackTag = "blackhole_outbound";
             }
@@ -339,12 +452,15 @@ The patcher is designed to be safe to run repeatedly.
 | Path | Purpose |
 |---|---|
 | `/usr/libexec/xray_extd/xray_extd.lua` | Main Lua daemon |
+| `/usr/libexec/xray_extd/xray_subscription_parser.lua` | URI and Base64 subscription parser |
 | `/usr/libexec/xray_extd/xray_subscription_json_parser.lua` | JSON subscription parser |
+| `/usr/libexec/xray_extd/xray_subscription_identity.lua` | Router identity provider for subscription requests |
 | `/usr/lib/lua/xray_grpc.so` | Native gRPC module |
 | `/usr/libexec/xray_extd/upstream_patches.sh` | Upstream compatibility patch manager |
 | `/www/luci-static/resources/view/xray/xray_ext.js` | LuCI interface |
 | `/etc/config/xray_ext` | Persistent Xray Extender configuration |
 | `/etc/xray_ext/patch-backups/` | Upstream patch backups |
+| `/etc/xray_ext/subscription_meta.json` | Legacy subscription metadata migration source |
 | `/tmp/xray_ext/subscription_retry_state.json` | Temporary per-subscription retry state |
 | `/tmp/xray_extd_runtime_lists.json` | Temporary runtime outbound snapshot |
 
@@ -395,9 +511,13 @@ BACKUP PROBE
 FAILOVER
 ```
 
-For subscription retry diagnostics, look for messages containing:
+For subscription update and retry diagnostics, look for messages containing:
 
 ```text
+SUBSCRIPTION APPLY STAGED
+SUBSCRIPTION HEALTH COMMIT OK
+SUBSCRIPTION COMMIT OK
+SUBSCRIPTION COMMIT FAILED
 SUBSCRIPTION RETRY SCHEDULED
 SUBSCRIPTION RETRY RESTORED
 SUBSCRIPTION RETRY STATE CLEARED
@@ -427,7 +547,7 @@ The resulting package is placed under the target architecture's directory in:
 bin/packages/
 ```
 
-Package version and release number are maintained in the package `Makefile`.
+Package version and release number are maintained in the package `Makefile`. The daemon version string is maintained in `xray_extd.lua`.
 
 ## Configuration and data preservation
 
